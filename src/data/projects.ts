@@ -30,4 +30,13 @@ export const projects: Project[] = [
     category: 'Utility',
     tech: ['TypeScript', 'React'],
   },
+  {
+    name: 'savecmd',
+    tagline: 'Save shell commands, recall them with a hotkey picker',
+    description:
+      'Python tool for saving shell commands and recalling them from a hotkey picker, organized into groups. Keeps your go-to one-liners one keystroke away during an engagement.',
+    url: 'https://github.com/akgcybersec/savecmd',
+    category: 'Utility',
+    tech: ['Python'],
+  },
 ];
