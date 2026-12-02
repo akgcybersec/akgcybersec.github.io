@@ -1,0 +1,134 @@
+---
+title: "Attacking Azure part 1: unauthenticated Entra ID recon"
+description: "Tenant ID, federation, domains, public storage, and username validation against Entra ID before you have a credential, using AADInternals, MicroBurst, cloud_enum, and GetCredentialType."
+date: 2026-12-02
+seriesSlug: "azure-offensive"
+seriesTitle: "Attacking Azure"
+seriesPart: 1
+seriesDescription: "Offensive Azure and Entra ID: unauthenticated recon through Graph enumeration, token pivoting, RBAC abuse, and tenant-boundary attacks."
+tags: ["azure", "entra-id", "osint", "red-team", "azure-offensive"]
+draft: false
+---
+
+> Lab notes from authorised assessments and training environments. Do not point these techniques at tenants you do not own or have written permission to test.
+
+Before I have a credential for an Azure engagement, I want five things: confirmation the org is on Microsoft 365, the tenant ID, whether auth is federated to ADFS, every domain in the tenant, and a validated username list. I also want the public attack surface: open blob storage and exposed services. None of that needs a password guess.
+
+This is **part 1** of the Attacking Azure series. Later parts cover [initial access and Graph enumeration](/blog/azure-authenticated-enumeration/), [following a privilege escalation chain](/blog/azure-attack-chain/), and [persistence and tenant-boundary abuse](/blog/azure-persistence-and-pivot/).
+
+Two phases run here. **Identity recon** (tenant, users, federation) and **attack-surface recon** (storage, services). Both are anonymous, so I run them together.
+
+## Fingerprint the tenant by DNS
+
+DNS confirms Microsoft 365 before any Azure-specific call:
+
+```bash
+dig +short MX contoso.com      # *.mail.protection.outlook.com = Exchange Online
+dig +short TXT contoso.com     # SPF include:spf.protection.outlook.com
+dig +short CNAME autodiscover.contoso.com   # points at autodiscover.outlook.com
+```
+
+An MX at `*.mail.protection.outlook.com` or an SPF with `spf.protection.outlook.com` means the org runs M365. MX pointing at a third-party gateway (Proofpoint, Mimecast) does not rule it out, so check SPF and the endpoints below too.
+
+## Tenant ID and federation status
+
+`GetUserRealm` returns both with one unauthenticated call:
+
+```bash
+curl -s "https://login.microsoftonline.com/getuserrealm.srf?login=user@contoso.com&xml=1"
+```
+
+```xml
+<RealmInfo>
+  <NameSpaceType>Managed</NameSpaceType>
+  <DomainName>contoso.com</DomainName>
+  <CloudInstanceIssuerUri>https://sts.windows.net/<tenant-id>/</CloudInstanceIssuerUri>
+</RealmInfo>
+```
+
+`NameSpaceType: Federated` means primary auth is delegated to an external IdP, usually on-prem ADFS, and the response then carries an `AuthURL` pointing at it. A federated domain ignores Microsoft-side password attempts, so you target the real IdP or find a non-federated domain in the same tenant. The `openid-configuration` endpoint gives the same tenant ID plus the token and authorization endpoints:
+
+```bash
+curl -s "https://login.microsoftonline.com/contoso.com/.well-known/openid-configuration" | jq .issuer
+```
+
+## Enumerate domains and tenant metadata
+
+[AADInternals](https://github.com/Gerenios/AADInternals) is the reference toolkit for this phase:
+
+```powershell
+Invoke-AADIntReconAsOutsider -Domain contoso.com | Format-Table
+```
+
+Returns tenant brand, tenant ID, the tenant's Microsoft Defender for Identity instance if present, and a table of every other domain with DNS, SPF, DMARC, and type. An MDI instance means on-prem AD is synced, so an on-prem compromise reaches the cloud tenant. Microsoft has restricted the full domain dump on some tenants, so expect thinner output than older write-ups show. [AADOutsider-py](https://github.com/synacktiv/AADOutsider-py) does the same calls without PowerShell, and [azhunt](https://github.com/haxxm0nkey/azhunt) is a Go option that takes a domain on stdin and returns related domains plus tenant name, ID, and region for bulk runs.
+
+This surface moves. Sprocket's ["tenant enumeration is dead"](https://www.sprocketsecurity.com/blog/tenant-enumeration-is-dead) then ["tenant enumeration is back"](https://www.sprocketsecurity.com/blog/tenant-enumeration-is-back) tracks it: the old SOAP/autodiscover domain dump got restricted, OpenID-based lookups still work. Re-check before trusting any single method.
+
+## Enumerate public storage and services
+
+Entra recon tells you about identities. This tells you what is already exposed. [MicroBurst](https://github.com/NetSPI/MicroBurst) brute-forces a base keyword against Azure DNS and public HTTP, no auth involved:
+
+```powershell
+Invoke-EnumerateAzureSubDomains -Base contoso -Verbose   # web apps, Key Vault, DBs, storage DNS
+Invoke-EnumerateAzureBlobs -Base contoso                 # public blob containers and their files
+```
+
+`Invoke-EnumerateAzureSubDomains` resolves names like `contoso.blob.core.windows.net`, `contoso.vault.azure.net`, and `contoso.azurewebsites.net` to map which services exist. `Invoke-EnumerateAzureBlobs` then checks containers on any storage account it finds and lists files in the public ones. NetSPI's ["Anonymously Enumerating Azure Services"](https://www.netspi.com/blog/technical/cloud-penetration-testing/enumerating-azure-services/) is the primary reference. [cloud_enum](https://github.com/initstring/cloud_enum) does the cross-platform version (`apt install cloud-enum` on Kali) and checks storage accounts, open containers, and hosted databases from a keyword:
+
+```bash
+cloud_enum -k contoso -k contoso-corp
+```
+
+A missing hit does not mean no cloud. IP-restricted and private endpoints will not resolve publicly.
+
+## Confirm usernames without guessing a password
+
+The obvious method, POSTing a wrong password to the token endpoint and reading `AADSTS50034` (no such user) versus `AADSTS50126` (user exists, bad password), is a logged auth attempt per name. It works but it is a spray, so it belongs in part 2.
+
+The clean route is the endpoint the sign-in page itself calls before you type a password:
+
+```bash
+curl -s -X POST "https://login.microsoftonline.com/common/GetCredentialType" \
+  -H "Content-Type: application/json" \
+  -d '{"username":"user@contoso.com","isOtherIdpSupported":true}'
+```
+
+`IfExistsResult: 0` is commonly read as "account exists", nonzero as "it does not". No password is sent, so there is nothing to lock out. This is undocumented behaviour, not a published contract, so verify it on the live tenant before trusting it at scale. AADInternals wraps it:
+
+```powershell
+Get-Content users.txt | Invoke-AADIntUserEnumerationAsOutsider -Method Normal
+```
+
+`-Method` also takes `Autologon`, which hits the WS-Trust endpoint behind Seamless SSO. [Varonis documented that path as a way past Smart Lockout](https://www.varonis.com/blog/ws-trust-autologon-endpoint), since lockout throttling was built around the normal sign-in page, not WS-Trust.
+
+A second passive check is OneDrive. [nyxgeek/onedrive_user_enum](https://github.com/nyxgeek/onedrive_user_enum) (TrustedSec) reads HTTP response codes off SharePoint personal-site URLs to confirm valid users, no login attempt at all:
+
+```bash
+python onedrive_enum.py -d contoso.com -U user_list.txt
+```
+
+## Where this scales
+
+[TeamFiltration](https://github.com/Flangvik/TeamFiltration) chains OSINT, OneDrive validation (~300/s via the Teams API), and spraying into one framework. Proofpoint tracked a 2026 campaign using it to validate accounts at that rate without triggering lockout. To avoid per-IP detection, operators route attempts through [FireProx](https://github.com/ustayready/fireprox) + [CredMaster](https://github.com/knavesec/CredMaster), which rotate source IP through AWS API Gateway. Everything in this paragraph crosses from recon into active account attacks: rate limits, lockout thresholds, and rules of engagement apply.
+
+## What each finding tells you next
+
+| Finding | Next step |
+|---------|-----------|
+| MX / SPF at `*.outlook.com` | Confirmed M365, run the rest of this list |
+| `NameSpaceType: Federated` | Target the ADFS/IdP endpoint, not Microsoft's login page |
+| MDI instance present | On-prem AD synced, on-prem compromise reaches the tenant |
+| Public blob container | Pull files, grep for secrets and connection strings |
+| Exposed `azurewebsites.net` app | Separate web attack surface |
+| `IfExistsResult: 0` for a batch | Validated username list for part 2 |
+| Seamless SSO / Autologon enabled | Spray via WS-Trust, not the throttled sign-in page |
+
+## Defensive notes
+
+- Enable Smart Lockout and Entra ID Protection, then separately test whether your WS-Trust/Autologon endpoint is reachable and throttled. It often is not by default.
+- Set storage containers to private. Public blob access is the single most common anonymous finding, and MicroBurst needs no credential to read it.
+- Monitor sign-in logs for volume against `GetCredentialType` and the WS-Trust endpoint, not just failed interactive logins.
+- Watch for TeamFiltration's hardcoded user agent and its Teams client ID (`1fec8e78-bce4-4aaf-ab1b-5451cc387264`). Elastic ships rules for both.
+- The tenant ID is metadata, not a secret. Spend the effort on MFA coverage and Conditional Access.
+
+Next in the series: [getting a foothold and enumerating Entra ID over Microsoft Graph](/blog/azure-authenticated-enumeration/).
