@@ -1,0 +1,179 @@
+---
+---
+<div
+  id="cmdk"
+  class="fixed inset-0 z-[60] hidden items-start justify-center px-4 pt-[12vh]"
+  role="dialog"
+  aria-modal="true"
+  aria-label="Command search"
+>
+  <div id="cmdk-backdrop" class="absolute inset-0" style="background: rgba(0,0,0,0.6);"></div>
+  <div
+    class="relative w-full max-w-xl rounded-xl border overflow-hidden shadow-2xl"
+    style="background: var(--color-bg-elev); border-color: var(--color-border-strong);"
+  >
+    <div class="flex items-center gap-3 px-4 py-3" style="border-bottom: 1px solid var(--color-border);">
+      <span class="font-mono text-sm text-[color:var(--color-accent)]">$</span>
+      <input
+        id="cmdk-input"
+        type="search"
+        autocomplete="off"
+        placeholder="Search commands..."
+        class="flex-1 bg-transparent font-mono text-sm text-[color:var(--color-text)] placeholder:text-[color:var(--color-text-muted)] outline-none"
+        aria-label="Search commands"
+      />
+      <kbd class="font-mono text-[11px] text-[color:var(--color-text-muted)] border border-[color:var(--color-border)] rounded px-1.5 py-0.5">esc</kbd>
+    </div>
+    <div id="cmdk-results" class="max-h-[50vh] overflow-y-auto py-2"></div>
+    <div
+      class="flex items-center justify-between px-4 py-2 font-mono text-[11px] text-[color:var(--color-text-muted)]"
+      style="border-top: 1px solid var(--color-border);"
+    >
+      <span><kbd>↑↓</kbd> move · <kbd>↵</kbd> open · <kbd>esc</kbd> close</span>
+      <a href="/commands" class="hover:text-[color:var(--color-accent)] transition">Full search →</a>
+    </div>
+  </div>
+</div>
+
+<style>
+  #cmdk kbd {
+    border: 1px solid var(--color-border);
+    border-radius: 3px;
+    padding: 0 4px;
+  }
+  .cmdk-row.is-active {
+    background: var(--color-bg-card);
+  }
+  .cmdk-row.is-active .cmdk-arrow { opacity: 1; }
+</style>
+
+<script>
+  import { rankCommands, type CommandEntry } from '../scripts/command-search';
+
+  const modal = document.getElementById('cmdk')!;
+  const input = document.getElementById('cmdk-input') as HTMLInputElement;
+  const results = document.getElementById('cmdk-results')!;
+  const backdrop = document.getElementById('cmdk-backdrop')!;
+
+  let index: CommandEntry[] | null = null;
+  let loading = false;
+  let rows: CommandEntry[] = [];
+  let active = 0;
+
+  const esc = (s: string) =>
+    s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+  const ensureIndex = async () => {
+    if (index || loading) return;
+    loading = true;
+    try {
+      index = await (await fetch('/commands.json')).json();
+    } catch {
+      index = [];
+    }
+    loading = false;
+    if (modal.classList.contains('flex')) render();
+  };
+
+  const partLabel = (c: CommandEntry) => {
+    const m = c.postTitle.match(/part (\d+)/i);
+    return c.series ? `${c.series.replace(/^Attacking\s+/, '')}${m ? ' · part ' + m[1] : ''}` : c.postTitle;
+  };
+
+  const render = () => {
+    const q = input.value.trim();
+    rows = q && index ? rankCommands(index, q, 20) : [];
+    active = 0;
+    if (!q) {
+      results.innerHTML = '<p class="px-4 py-6 text-center font-mono text-xs text-[color:var(--color-text-muted)]">Type to search 250+ commands from the posts</p>';
+      return;
+    }
+    if (!rows.length) {
+      results.innerHTML = '<p class="px-4 py-6 text-center font-mono text-xs text-[color:var(--color-text-muted)]">No matches</p>';
+      return;
+    }
+    results.innerHTML = rows
+      .map(
+        (c, i) => `
+        <a href="${esc(c.postUrl)}#${esc(c.sectionSlug)}" data-row="${i}" class="cmdk-row flex items-center gap-3 px-4 py-2.5 ${i === 0 ? 'is-active' : ''}">
+          <span class="cmdk-arrow shrink-0 font-mono text-xs text-[color:var(--color-accent)]" style="opacity:${i === 0 ? 1 : 0}">→</span>
+          <span class="min-w-0 flex-1">
+            <span class="block font-mono text-xs text-[color:var(--color-text)] truncate">${esc(c.label)}</span>
+            <span class="block font-mono text-[11px] text-[color:var(--color-text-muted)] truncate">${esc(partLabel(c))} › ${esc(c.sectionText || 'post')}</span>
+          </span>
+          <span class="shrink-0 font-mono text-[10px] text-[color:var(--color-text-muted)] uppercase">${esc(c.lang)}</span>
+        </a>`
+      )
+      .join('');
+  };
+
+  const setActive = (next: number) => {
+    const links = Array.from(results.querySelectorAll<HTMLElement>('.cmdk-row'));
+    if (!links.length) return;
+    active = (next + links.length) % links.length;
+    links.forEach((l, i) => {
+      l.classList.toggle('is-active', i === active);
+      const arrow = l.querySelector<HTMLElement>('.cmdk-arrow');
+      if (arrow) arrow.style.opacity = i === active ? '1' : '0';
+    });
+    links[active].scrollIntoView({ block: 'nearest' });
+  };
+
+  const open = () => {
+    modal.classList.remove('hidden');
+    modal.classList.add('flex');
+    document.body.style.overflow = 'hidden';
+    input.value = '';
+    render();
+    input.focus();
+    ensureIndex();
+  };
+
+  const close = () => {
+    modal.classList.add('hidden');
+    modal.classList.remove('flex');
+    document.body.style.overflow = '';
+  };
+
+  input.addEventListener('input', render);
+  backdrop.addEventListener('click', close);
+
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      setActive(active + 1);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      setActive(active - 1);
+    } else if (e.key === 'Enter') {
+      const link = results.querySelectorAll<HTMLAnchorElement>('.cmdk-row')[active];
+      if (link) {
+        e.preventDefault();
+        window.location.href = link.href;
+      }
+    } else if (e.key === 'Escape') {
+      close();
+    }
+  });
+
+  document.addEventListener('keydown', (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+      e.preventDefault();
+      modal.classList.contains('flex') ? close() : open();
+      return;
+    }
+    const tag = (e.target as HTMLElement)?.tagName;
+    const typing = tag === 'INPUT' || tag === 'TEXTAREA' || (e.target as HTMLElement)?.isContentEditable;
+    if (e.key === '/' && !typing && !modal.classList.contains('flex')) {
+      e.preventDefault();
+      open();
+    }
+  });
+
+  document.querySelectorAll('[data-cmdk-open]').forEach((el) =>
+    el.addEventListener('click', (e) => {
+      e.preventDefault();
+      open();
+    })
+  );
+</script>

@@ -4,6 +4,7 @@ import { Icon } from 'astro-icon/components';
 
 const links = [
   { href: '/blog', label: 'Blog' },
+  { href: '/commands', label: 'Commands' },
   { href: '/#projects', label: 'Projects' },
   { href: '/#about', label: 'About' },
   { href: '/#contact', label: 'Contact' },
@@ -36,6 +37,16 @@ const links = [
     </nav>
 
     <div class="flex items-center gap-3">
+      <button
+        type="button"
+        data-cmdk-open
+        aria-label="Search commands"
+        class="group flex items-center gap-2 rounded-md border px-2.5 py-1.5 font-mono text-xs text-[color:var(--color-text-muted)] hover:text-[color:var(--color-accent)] transition"
+        style="border-color: var(--color-border);"
+      >
+        <Icon name="lucide:search" class="w-3.5 h-3.5" />
+        <kbd class="hidden sm:inline">⌘K</kbd>
+      </button>
       <a
         href={site.socials.github}
         target="_blank"
