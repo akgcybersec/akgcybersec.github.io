@@ -16,6 +16,8 @@ interface Props {
   date: Date;
   updated?: Date;
   tags: string[];
+  parentSeriesTitle?: string;
+  parentSeriesSlug?: string;
   seriesTitle?: string;
   seriesPart?: number;
   prevInSeries?: SeriesLink;
@@ -30,6 +32,8 @@ const {
   date,
   updated,
   tags,
+  parentSeriesTitle,
+  parentSeriesSlug,
   seriesTitle,
   seriesPart,
   prevInSeries,
@@ -140,9 +144,16 @@ const formatter = new Intl.DateTimeFormat('en-US', {
           style="border-top: 1px solid var(--color-border);"
           aria-label="Series navigation"
         >
+          {parentSeriesTitle && parentSeriesSlug && (
+            <p class="font-mono text-xs uppercase tracking-wider text-[color:var(--color-text-muted)] mb-2">
+              <a href={`/blog/series/${parentSeriesSlug}`} class="text-[color:var(--color-accent)] hover:underline">
+                {parentSeriesTitle}
+              </a>
+            </p>
+          )}
           {seriesTitle && seriesPart && (
             <p class="font-mono text-xs uppercase tracking-wider text-[color:var(--color-text-muted)] mb-6">
-              {seriesTitle} · Part {seriesPart}
+              {parentSeriesTitle ? '→ ' : ''}{seriesTitle} · Part {seriesPart}
             </p>
           )}
           <div class="grid gap-4 sm:grid-cols-2">
