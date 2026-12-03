@@ -1,0 +1,72 @@
+---
+import { Icon } from 'astro-icon/components';
+import type { CollectionEntry } from 'astro:content';
+
+interface Props {
+  slug: string;
+  title: string;
+  description: string;
+  posts: CollectionEntry<'blog'>[];
+  nested?: boolean;
+}
+
+const { slug, title, description, posts, nested = false } = Astro.props;
+const formatter = new Intl.DateTimeFormat('en-US', {
+  year: 'numeric',
+  month: 'short',
+  day: 'numeric',
+});
+---
+<details id={slug} class={`scroll-mt-24 ${nested ? 'rounded-xl border border-[color:var(--color-border)] p-4 sm:p-5' : 'card p-5 sm:p-6'}`}>
+  <summary class="list-none cursor-pointer">
+    <div class="flex items-start justify-between gap-4">
+      <div>
+        <h2 class={`font-display font-semibold text-[color:var(--color-text)] ${nested ? 'text-xl' : 'text-2xl'}`}>
+          {title}
+        </h2>
+        {description && (
+          <p class="mt-2 text-sm text-[color:var(--color-text-dim)] max-w-3xl">
+            {description}
+          </p>
+        )}
+      </div>
+      <div class="flex items-center gap-3 shrink-0 pt-1">
+        <span class="font-mono text-xs text-[color:var(--color-text-muted)]">
+          {posts.length} {posts.length === 1 ? 'post' : 'posts'}
+        </span>
+        <Icon name="lucide:chevron-down" class="w-4 h-4 text-[color:var(--color-text-muted)]" />
+      </div>
+    </div>
+  </summary>
+
+  <div class="space-y-3 mt-4">
+    {posts.map((post) => (
+      <a
+        href={`/blog/${post.id}/`}
+        class="border border-[color:var(--color-border)] rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-baseline gap-3 sm:gap-8 group hover:border-[color:var(--color-accent)]/40 transition"
+      >
+        <div class="font-mono text-xs text-[color:var(--color-text-muted)] shrink-0 sm:w-28 sm:pt-1">
+          Part {post.data.seriesPart ?? '-'}
+          <div class="mt-1">{formatter.format(post.data.date)}</div>
+        </div>
+        <div class="flex-1 min-w-0">
+          <h3 class="font-display text-lg font-semibold text-[color:var(--color-text)] group-hover:text-[color:var(--color-accent)] transition">
+            {post.data.title}
+          </h3>
+          <p class="mt-1 text-sm text-[color:var(--color-text-dim)]">
+            {post.data.description}
+          </p>
+          <div class="mt-2 flex flex-wrap gap-1.5">
+            {post.data.tags.filter((tag) => tag !== 'windows-internals-series').map((tag) => (
+              <span class="tag">{tag}</span>
+            ))}
+          </div>
+        </div>
+        <Icon
+          name="lucide:arrow-up-right"
+          class="w-4 h-4 text-[color:var(--color-text-muted)] group-hover:text-[color:var(--color-accent)] transition sm:mt-1"
+        />
+      </a>
+    ))}
+  </div>
+</details>

@@ -2,6 +2,7 @@
 import BaseLayout from '../../layouts/BaseLayout.astro';
 import { getCollection } from 'astro:content';
 import { Icon } from 'astro-icon/components';
+import SeriesCard from '../../components/SeriesCard.astro';
 
 const posts = (await getCollection('blog', ({ data }) => !data.draft)).sort(
   (a, b) => b.data.date.getTime() - a.data.date.getTime()
@@ -35,6 +36,32 @@ const seriesGroups = [...seriesMap.entries()]
     };
   })
   .sort((a, b) => b.latestDate - a.latestDate);
+
+type SeriesGroup = (typeof seriesGroups)[number];
+type TopLevelEntry =
+  | { kind: 'series'; series: SeriesGroup; latestDate: number }
+  | { kind: 'parent'; slug: string; title: string; description: string; children: SeriesGroup[]; latestDate: number };
+
+const topLevel: TopLevelEntry[] = [];
+const parents = new Map<string, Extract<TopLevelEntry, { kind: 'parent' }>>();
+for (const series of seriesGroups) {
+  const parentPost = series.posts.find((post) => post.data.parentSeriesSlug);
+  if (!parentPost) {
+    topLevel.push({ kind: 'series', series, latestDate: series.latestDate });
+    continue;
+  }
+  const { parentSeriesSlug, parentSeriesTitle, parentSeriesDescription } = parentPost.data;
+  let parent = parents.get(parentSeriesSlug!);
+  if (!parent) {
+    parent = { kind: 'parent', slug: parentSeriesSlug!, title: parentSeriesTitle ?? parentSeriesSlug!, description: '', children: [], latestDate: 0 };
+    parents.set(parentSeriesSlug!, parent);
+    topLevel.push(parent);
+  }
+  parent.description ||= parentSeriesDescription ?? '';
+  parent.children.push(series);
+  parent.latestDate = Math.max(parent.latestDate, series.latestDate);
+}
+topLevel.sort((a, b) => b.latestDate - a.latestDate);
 
 const seriesPostIds = new Set(seriesGroups.flatMap((group) => group.posts.map((post) => post.id)));
 const otherPosts = posts.filter((post) => !seriesPostIds.has(post.id));
@@ -138,68 +165,68 @@ const formatter = new Intl.DateTimeFormat('en-US', {
               Series
             </div>
             <div class="space-y-8">
-              {seriesGroups.map((series) => (
-                <details class="card p-5 sm:p-6">
-                  <summary class="list-none cursor-pointer">
-                    <div class="flex items-start justify-between gap-4">
-                      <div>
-                        <h2 class="font-display text-2xl font-semibold text-[color:var(--color-text)]">
-                          {series.title}
-                        </h2>
-                        {series.description && (
-                          <p class="mt-2 text-sm text-[color:var(--color-text-dim)] max-w-3xl">
-                            {series.description}
-                          </p>
-                        )}
+              {topLevel.map((entry) =>
+                entry.kind === 'series' ? (
+                  <SeriesCard
+                    slug={entry.series.slug}
+                    title={entry.series.title}
+                    description={entry.series.description}
+                    posts={entry.series.posts}
+                  />
+                ) : (
+                  <details id={entry.slug} class="card p-5 sm:p-6 scroll-mt-24">
+                    <summary class="list-none cursor-pointer">
+                      <div class="flex items-start justify-between gap-4">
+                        <div>
+                          <h2 class="font-display text-2xl font-semibold text-[color:var(--color-text)]">
+                            {entry.title}
+                          </h2>
+                          {entry.description && (
+                            <p class="mt-2 text-sm text-[color:var(--color-text-dim)] max-w-3xl">
+                              {entry.description}
+                            </p>
+                          )}
+                        </div>
+                        <div class="flex items-center gap-3 shrink-0 pt-1">
+                          <span class="font-mono text-xs text-[color:var(--color-text-muted)]">
+                            {entry.children.length} series
+                          </span>
+                          <Icon name="lucide:chevron-down" class="w-4 h-4 text-[color:var(--color-text-muted)]" />
+                        </div>
                       </div>
-                      <div class="flex items-center gap-3 shrink-0 pt-1">
-                        <span class="font-mono text-xs text-[color:var(--color-text-muted)]">
-                          {series.posts.length} posts
-                        </span>
-                        <Icon
-                          name="lucide:chevron-down"
-                          class="w-4 h-4 text-[color:var(--color-text-muted)]"
+                    </summary>
+                    <div class="space-y-4 mt-4">
+                      {entry.children.map((series) => (
+                        <SeriesCard
+                          slug={series.slug}
+                          title={series.title}
+                          description={series.description}
+                          posts={series.posts}
+                          nested
                         />
-                      </div>
+                      ))}
                     </div>
-                  </summary>
-
-                  <div class="space-y-3 mt-4">
-                    {series.posts.map((post) => (
-                      <a
-                        href={`/blog/${post.id}/`}
-                        class="border border-[color:var(--color-border)] rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-baseline gap-3 sm:gap-8 group hover:border-[color:var(--color-accent)]/40 transition"
-                      >
-                        <div class="font-mono text-xs text-[color:var(--color-text-muted)] shrink-0 sm:w-28 sm:pt-1">
-                          Part {post.data.seriesPart ?? '-'}
-                          <div class="mt-1">{formatter.format(post.data.date)}</div>
-                        </div>
-                        <div class="flex-1 min-w-0">
-                          <h3 class="font-display text-lg font-semibold text-[color:var(--color-text)] group-hover:text-[color:var(--color-accent)] transition">
-                            {post.data.title}
-                          </h3>
-                          <p class="mt-1 text-sm text-[color:var(--color-text-dim)]">
-                            {post.data.description}
-                          </p>
-                          <div class="mt-2 flex flex-wrap gap-1.5">
-                            {post.data.tags.filter((tag) => tag !== 'windows-internals-series').map((tag) => (
-                              <span class="tag">{tag}</span>
-                            ))}
-                          </div>
-                        </div>
-                        <Icon
-                          name="lucide:arrow-up-right"
-                          class="w-4 h-4 text-[color:var(--color-text-muted)] group-hover:text-[color:var(--color-accent)] transition sm:mt-1"
-                        />
-                      </a>
-                    ))}
-                  </div>
-                </details>
-              ))}
+                  </details>
+                )
+              )}
             </div>
           </div>
         )}
       </div>
     )}
   </section>
+  <script>
+    const openFromHash = () => {
+      const target = location.hash && document.getElementById(decodeURIComponent(location.hash.slice(1)));
+      let el = target instanceof HTMLElement ? target : null;
+      while (el) {
+        if (el instanceof HTMLDetailsElement) el.open = true;
+        el = el.parentElement;
+      }
+      if (target) target.scrollIntoView({ block: 'start' });
+    };
+    openFromHash();
+    window.addEventListener('load', openFromHash, { once: true });
+    window.addEventListener('hashchange', openFromHash);
+  </script>
 </BaseLayout>
