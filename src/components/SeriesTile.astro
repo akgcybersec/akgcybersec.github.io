@@ -1,0 +1,123 @@
+---
+import { Icon } from 'astro-icon/components';
+import type { CollectionEntry } from 'astro:content';
+
+interface Group {
+  slug?: string;
+  label?: string;
+  posts: CollectionEntry<'blog'>[];
+}
+
+interface Props {
+  slug: string;
+  title: string;
+  description: string;
+  groups: Group[];
+  spanClass?: string;
+}
+
+const { slug, title, description, groups, spanClass = '' } = Astro.props;
+const total = groups.reduce((n, g) => n + g.posts.length, 0);
+const latest = new Date(Math.max(...groups.flatMap((g) => g.posts.map((p) => p.data.date.getTime()))));
+const formatter = new Intl.DateTimeFormat('en-US', { year: 'numeric', month: 'short', day: 'numeric' });
+---
+<details id={slug} class={`bento-tile group card relative overflow-hidden p-0 scroll-mt-24 ${spanClass}`}>
+  <summary class="list-none cursor-pointer flex flex-col p-6">
+    <span
+      aria-hidden="true"
+      class="pointer-events-none absolute right-5 top-3 font-mono text-5xl sm:top-2 sm:text-7xl font-bold leading-none text-[color:var(--color-border-strong)] transition group-hover:text-[color:var(--color-accent-glow)]"
+    >
+      {String(total).padStart(2, '0')}
+    </span>
+
+    <h2 class="relative pr-20 font-display text-2xl font-semibold text-[color:var(--color-text)] group-hover:text-[color:var(--color-accent)] transition">
+      {title}
+    </h2>
+    {description && (
+      <p class="relative mt-2 max-w-2xl text-sm text-[color:var(--color-text-dim)]">{description}</p>
+    )}
+
+    <div class="relative mt-auto pt-6">
+      <div class="flex gap-3">
+        {groups.map((group) => (
+          <div class="min-w-0" style={`flex: ${group.posts.length} 1 0%;`}>
+            {group.label && (
+              <div class="mb-1.5 font-mono text-[11px] uppercase tracking-wider text-[color:var(--color-accent)]">
+                {group.label} · {group.posts.length}
+              </div>
+            )}
+            <div class="flex gap-1">
+              {group.posts.map(() => (
+                <span class="h-1.5 flex-1 rounded-full bg-[color:var(--color-accent-dim)] opacity-60 transition group-hover:opacity-100" />
+              ))}
+            </div>
+          </div>
+        ))}
+      </div>
+      <div class="mt-4 flex flex-wrap items-center justify-between gap-x-4 gap-y-2 font-mono text-xs text-[color:var(--color-text-muted)]">
+        <span class="whitespace-nowrap">{total} {total === 1 ? 'post' : 'posts'} · {formatter.format(latest)}</span>
+        <span class="ml-auto inline-flex items-center gap-1.5 whitespace-nowrap group-hover:text-[color:var(--color-accent)] transition">
+          <span class="group-open:hidden">View parts</span>
+          <span class="hidden group-open:inline">Close</span>
+          <Icon name="lucide:chevron-down" class="w-4 h-4 transition group-open:rotate-180" />
+        </span>
+      </div>
+    </div>
+  </summary>
+
+  <div class="px-6 pb-6">
+    {groups.map((group) => (
+      <div id={group.slug} class="scroll-mt-24 pt-5 mt-1" style="border-top: 1px solid var(--color-border);">
+        {group.label && (
+          <div class="mb-3 flex items-baseline justify-between font-mono text-xs uppercase tracking-wider">
+            <span class="text-[color:var(--color-accent)]">{group.label}</span>
+            <span class="text-[color:var(--color-text-muted)]">{group.posts.length} {group.posts.length === 1 ? 'part' : 'parts'}</span>
+          </div>
+        )}
+        <div class="space-y-3 pb-2">
+          {group.posts.map((post) => (
+            <a
+              href={`/blog/${post.id}/`}
+              class="border border-[color:var(--color-border)] rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-baseline gap-3 sm:gap-8 group/post hover:border-[color:var(--color-accent)]/40 transition"
+            >
+              <div class="font-mono text-xs text-[color:var(--color-text-muted)] shrink-0 sm:w-28 sm:pt-1">
+                Part {post.data.seriesPart ?? '-'}
+                <div class="mt-1">{formatter.format(post.data.date)}</div>
+              </div>
+              <div class="flex-1 min-w-0">
+                <h3 class="font-display text-lg font-semibold text-[color:var(--color-text)] group-hover/post:text-[color:var(--color-accent)] transition">
+                  {post.data.title}
+                </h3>
+                <p class="mt-1 text-sm text-[color:var(--color-text-dim)]">{post.data.description}</p>
+                <div class="mt-2 flex flex-wrap gap-1.5">
+                  {post.data.tags.filter((tag) => tag !== 'windows-internals-series').map((tag) => (
+                    <span class="tag">{tag}</span>
+                  ))}
+                </div>
+              </div>
+              <Icon
+                name="lucide:arrow-up-right"
+                class="w-4 h-4 text-[color:var(--color-text-muted)] group-hover/post:text-[color:var(--color-accent)] transition sm:mt-1"
+              />
+            </a>
+          ))}
+        </div>
+      </div>
+    ))}
+  </div>
+</details>
+
+<style>
+  .bento-tile[open] {
+    grid-column: 1 / -1;
+  }
+  .bento-tile:not([open]) > summary {
+    height: 100%;
+  }
+  .bento-tile[open]:hover {
+    transform: none;
+  }
+  summary::-webkit-details-marker {
+    display: none;
+  }
+</style>

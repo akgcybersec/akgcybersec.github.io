@@ -2,7 +2,7 @@
 import BaseLayout from '../../layouts/BaseLayout.astro';
 import { getCollection } from 'astro:content';
 import { Icon } from 'astro-icon/components';
-import SeriesCard from '../../components/SeriesCard.astro';
+import SeriesTile from '../../components/SeriesTile.astro';
 
 const posts = (await getCollection('blog', ({ data }) => !data.draft)).sort(
   (a, b) => b.data.date.getTime() - a.data.date.getTime()
@@ -63,10 +63,35 @@ for (const series of seriesGroups) {
 }
 topLevel.sort((a, b) => b.latestDate - a.latestDate);
 
-const shortTitle = (title: string) => {
-  const rest = title.includes(': ') ? title.slice(title.indexOf(': ') + 2) : title;
-  return rest.charAt(0).toUpperCase() + rest.slice(1);
+// Bento zig-zag on 3 columns: each row is one wide and one narrow tile, alternating sides, so there are no gaps.
+const tileSpan = (index: number, count: number) => {
+  if (count % 2 === 1 && index === count - 1) return 'md:col-span-2 lg:col-span-3';
+  const row = Math.floor(index / 2);
+  const wideFirst = row % 2 === 0;
+  return (index % 2 === 0) === wideFirst ? 'lg:col-span-2' : '';
 };
+
+const tiles = topLevel.map((entry, index) =>
+  entry.kind === 'series'
+    ? {
+        slug: entry.series.slug,
+        title: entry.series.title,
+        description: entry.series.description,
+        groups: [{ posts: entry.series.posts }],
+        spanClass: tileSpan(index, topLevel.length),
+      }
+    : {
+        slug: entry.slug,
+        title: entry.title,
+        description: entry.description,
+        groups: entry.children.map((child) => ({
+          slug: child.slug,
+          label: child.title.replace(/^Attacking\s+/i, ''),
+          posts: child.posts,
+        })),
+        spanClass: tileSpan(index, topLevel.length),
+      }
+);
 
 const seriesPostIds = new Set(seriesGroups.flatMap((group) => group.posts.map((post) => post.id)));
 const otherPosts = posts.filter((post) => !seriesPostIds.has(post.id));
@@ -169,66 +194,16 @@ const formatter = new Intl.DateTimeFormat('en-US', {
             <div class="mb-4 font-mono text-xs uppercase tracking-wider text-[color:var(--color-text-muted)]">
               Series
             </div>
-            <div class="space-y-8">
-              {topLevel.map((entry) =>
-                entry.kind === 'series' ? (
-                  <SeriesCard
-                    slug={entry.series.slug}
-                    title={entry.series.title}
-                    description={entry.series.description}
-                    posts={entry.series.posts}
-                  />
-                ) : (
-                  <section id={entry.slug} class="scroll-mt-24">
-                    <div class="pl-4 mb-4" style="border-left: 2px solid var(--color-accent);">
-                      <h2 class="font-display text-2xl font-semibold text-[color:var(--color-text)]">
-                        {entry.title}
-                      </h2>
-                      {entry.description && (
-                        <p class="mt-2 text-sm text-[color:var(--color-text-dim)] max-w-3xl">
-                          {entry.description}
-                        </p>
-                      )}
-                    </div>
-                    <div class="grid gap-4 md:grid-cols-2">
-                      {entry.children.map((series) => (
-                        <div id={series.slug} class="card p-5 scroll-mt-24">
-                          <div class="flex items-baseline justify-between gap-4">
-                            <h3 class="font-display text-lg font-semibold text-[color:var(--color-text)]">
-                              {series.title.replace(/^Attacking\s+/i, '')}
-                            </h3>
-                            <span class="font-mono text-xs text-[color:var(--color-text-muted)] shrink-0">
-                              {series.posts.length} {series.posts.length === 1 ? 'part' : 'parts'}
-                            </span>
-                          </div>
-                          <ol class="mt-3">
-                            {series.posts.map((post) => (
-                              <li style="border-top: 1px solid var(--color-border);">
-                                <a
-                                  href={`/blog/${post.id}/`}
-                                  class="group flex items-baseline gap-3 py-2.5"
-                                  title={post.data.title}
-                                >
-                                  <span class="font-mono text-xs text-[color:var(--color-text-muted)] w-4 shrink-0">
-                                    {post.data.seriesPart ?? '-'}
-                                  </span>
-                                  <span class="flex-1 text-sm text-[color:var(--color-text)] group-hover:text-[color:var(--color-accent)] transition">
-                                    {shortTitle(post.data.title)}
-                                  </span>
-                                  <Icon
-                                    name="lucide:arrow-up-right"
-                                    class="w-3.5 h-3.5 shrink-0 text-[color:var(--color-text-muted)] group-hover:text-[color:var(--color-accent)] transition"
-                                  />
-                                </a>
-                              </li>
-                            ))}
-                          </ol>
-                        </div>
-                      ))}
-                    </div>
-                  </section>
-                )
-              )}
+            <div class="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
+              {tiles.map((tile) => (
+                <SeriesTile
+                  slug={tile.slug}
+                  title={tile.title}
+                  description={tile.description}
+                  groups={tile.groups}
+                  spanClass={tile.spanClass}
+                />
+              ))}
             </div>
           </div>
         )}
