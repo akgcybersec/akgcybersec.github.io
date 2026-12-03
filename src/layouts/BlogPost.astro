@@ -10,6 +10,11 @@ interface SeriesLink {
   part: number;
 }
 
+interface TocItem {
+  slug: string;
+  text: string;
+}
+
 interface Props {
   title: string;
   description: string;
@@ -24,6 +29,7 @@ interface Props {
   nextInSeries?: SeriesLink;
   references?: BlogReference[];
   related?: BlogRelated[];
+  toc?: TocItem[];
 }
 
 const {
@@ -40,6 +46,7 @@ const {
   nextInSeries,
   references = [],
   related = [],
+  toc = [],
 } = Astro.props;
 const formatter = new Intl.DateTimeFormat('en-US', {
   year: 'numeric',
@@ -49,7 +56,29 @@ const formatter = new Intl.DateTimeFormat('en-US', {
 ---
 <BaseLayout title={title} description={description}>
   <article class="container-x py-16 md:py-24">
-    <div class="mx-auto max-w-3xl">
+    <div class="relative mx-auto max-w-3xl">
+      {toc.length > 1 && (
+        <aside class="hidden xl:block absolute top-0 left-full ml-10 w-48 h-full" aria-label="On this page">
+          <nav id="post-toc" class="sticky top-28 max-h-[calc(100vh-9rem)] overflow-y-auto">
+            <p class="font-mono text-[11px] uppercase tracking-wider text-[color:var(--color-text-muted)] mb-3">
+              On this page
+            </p>
+            <ul class="space-y-1 border-l border-[color:var(--color-border)]">
+              {toc.map((item) => (
+                <li>
+                  <a
+                    href={`#${item.slug}`}
+                    data-toc-link={item.slug}
+                    class="block border-l -ml-px border-transparent py-1 pl-3 text-xs leading-snug text-[color:var(--color-text-muted)] hover:text-[color:var(--color-accent)] transition"
+                  >
+                    {item.text}
+                  </a>
+                </li>
+              ))}
+            </ul>
+          </nav>
+        </aside>
+      )}
       <a
         href="/blog"
         class="inline-flex items-center gap-2 font-mono text-xs text-[color:var(--color-text-dim)] hover:text-[color:var(--color-accent)] transition"
@@ -192,4 +221,126 @@ const formatter = new Intl.DateTimeFormat('en-US', {
       )}
     </div>
   </article>
+
+  <style is:global>
+    .prose-invert-custom :where(h2, h3) {
+      scroll-margin-top: 6rem;
+    }
+    .code-copy-btn {
+      position: absolute;
+      top: 0.5rem;
+      right: 0.5rem;
+      display: inline-flex;
+      align-items: center;
+      gap: 0.3rem;
+      padding: 0.25rem 0.5rem;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--color-text-muted);
+      background: var(--color-bg-card);
+      border: 1px solid var(--color-border);
+      border-radius: 6px;
+      opacity: 0;
+      transition: opacity 0.15s, color 0.15s, border-color 0.15s;
+      cursor: pointer;
+    }
+    .code-wrap:hover .code-copy-btn,
+    .code-copy-btn:focus-visible {
+      opacity: 1;
+    }
+    .code-copy-btn:hover {
+      color: var(--color-accent);
+      border-color: var(--color-accent-dim);
+    }
+    .code-copy-btn.copied {
+      color: var(--color-success);
+      border-color: var(--color-success);
+      opacity: 1;
+    }
+    @media (hover: none) {
+      .code-copy-btn { opacity: 1; }
+    }
+  </style>
+
+  <script>
+    const setup = () => {
+      document.querySelectorAll<HTMLElement>('.prose pre.astro-code').forEach((pre) => {
+        if (pre.parentElement?.classList.contains('code-wrap')) return;
+        const wrap = document.createElement('div');
+        wrap.className = 'code-wrap';
+        wrap.style.position = 'relative';
+        pre.parentNode?.insertBefore(wrap, pre);
+        wrap.appendChild(pre);
+
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'code-copy-btn';
+        btn.setAttribute('aria-label', 'Copy code');
+        btn.textContent = 'Copy';
+        wrap.appendChild(btn);
+
+        btn.addEventListener('click', async () => {
+          const code = pre.querySelector('code')?.innerText ?? pre.innerText;
+          try {
+            await navigator.clipboard.writeText(code);
+          } catch {
+            const ta = document.createElement('textarea');
+            ta.value = code;
+            ta.style.position = 'fixed';
+            ta.style.opacity = '0';
+            document.body.appendChild(ta);
+            ta.select();
+            document.execCommand('copy');
+            ta.remove();
+          }
+          btn.textContent = 'Copied';
+          btn.classList.add('copied');
+          setTimeout(() => {
+            btn.textContent = 'Copy';
+            btn.classList.remove('copied');
+          }, 1600);
+        });
+      });
+
+      const links = Array.from(document.querySelectorAll<HTMLAnchorElement>('[data-toc-link]'));
+      if (links.length) {
+        const headings = links
+          .map((l) => document.getElementById(l.dataset.tocLink!))
+          .filter((h): h is HTMLElement => !!h);
+        const on = ['text-[color:var(--color-accent)]', 'border-[color:var(--color-accent)]'];
+        const off = ['text-[color:var(--color-text-muted)]', 'border-transparent'];
+        let current = '';
+        const paint = () => {
+          // The active section is the last heading whose top has passed ~100px below the viewport top.
+          let active = headings[0]?.id ?? '';
+          for (const h of headings) {
+            if (h.getBoundingClientRect().top <= 110) active = h.id;
+            else break;
+          }
+          if (active === current) return;
+          current = active;
+          links.forEach((l) => {
+            const hit = l.dataset.tocLink === active;
+            l.classList.toggle(on[0], hit);
+            l.classList.toggle(on[1], hit);
+            l.classList.toggle(off[0], !hit);
+            l.classList.toggle(off[1], !hit);
+          });
+        };
+        let ticking = false;
+        const onScroll = () => {
+          if (ticking) return;
+          ticking = true;
+          requestAnimationFrame(() => {
+            paint();
+            ticking = false;
+          });
+        };
+        window.addEventListener('scroll', onScroll, { passive: true });
+        paint();
+      }
+    };
+    setup();
+    document.addEventListener('astro:after-swap', setup);
+  </script>
 </BaseLayout>

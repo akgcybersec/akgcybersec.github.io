@@ -64,8 +64,9 @@ export async function getStaticPaths() {
 }
 
 const { post, prevInSeries, nextInSeries } = Astro.props;
-const { Content } = await render(post);
+const { Content, headings } = await render(post);
 const refEntry = blogReferences[post.id] ?? { references: [], related: [] };
+const toc = headings.filter((h) => h.depth === 2);
 ---
 <BlogPost
   title={post.data.title}
@@ -77,6 +78,7 @@ const refEntry = blogReferences[post.id] ?? { references: [], related: [] };
   parentSeriesSlug={post.data.parentSeriesSlug}
   seriesTitle={post.data.seriesTitle}
   seriesPart={post.data.seriesPart}
+  toc={toc}
   prevInSeries={prevInSeries}
   nextInSeries={nextInSeries}
   references={refEntry.references}
