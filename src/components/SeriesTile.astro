@@ -1,6 +1,7 @@
 ---
 import { Icon } from 'astro-icon/components';
 import type { CollectionEntry } from 'astro:content';
+import PostRow from './PostRow.astro';
 
 interface Group {
   slug?: string;
@@ -65,45 +66,25 @@ const formatter = new Intl.DateTimeFormat('en-US', { year: 'numeric', month: 'sh
     </div>
   </summary>
 
-  <div class="px-6 pb-6">
-    {groups.map((group) => (
-      <div id={group.slug} class="scroll-mt-24 pt-5 mt-1" style="border-top: 1px solid var(--color-border);">
-        {group.label && (
-          <div class="mb-3 flex items-baseline justify-between font-mono text-xs uppercase tracking-wider">
-            <span class="text-[color:var(--color-accent)]">{group.label}</span>
-            <span class="text-[color:var(--color-text-muted)]">{group.posts.length} {group.posts.length === 1 ? 'part' : 'parts'}</span>
+  <div class="px-6 pb-6 pt-5 space-y-3" style="border-top: 1px solid var(--color-border);">
+    {groups.map((group) =>
+      group.label ? (
+        <details id={group.slug} class="subseries scroll-mt-24 rounded-lg border border-[color:var(--color-border)]">
+          <summary class="list-none cursor-pointer flex items-center justify-between gap-3 px-4 py-3.5">
+            <span class="font-mono text-xs uppercase tracking-wider text-[color:var(--color-accent)]">{group.label}</span>
+            <span class="inline-flex items-center gap-2 font-mono text-xs text-[color:var(--color-text-muted)]">
+              {group.posts.length} {group.posts.length === 1 ? 'part' : 'parts'}
+              <Icon name="lucide:chevron-down" class="sub-chevron w-4 h-4 transition" />
+            </span>
+          </summary>
+          <div class="space-y-3 px-4 pb-4 pt-1">
+            {group.posts.map((post) => <PostRow post={post} />)}
           </div>
-        )}
-        <div class="space-y-3 pb-2">
-          {group.posts.map((post) => (
-            <a
-              href={`/blog/${post.id}/`}
-              class="border border-[color:var(--color-border)] rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-baseline gap-3 sm:gap-8 group/post hover:border-[color:var(--color-accent)]/40 transition"
-            >
-              <div class="font-mono text-xs text-[color:var(--color-text-muted)] shrink-0 sm:w-28 sm:pt-1">
-                Part {post.data.seriesPart ?? '-'}
-                <div class="mt-1">{formatter.format(post.data.date)}</div>
-              </div>
-              <div class="flex-1 min-w-0">
-                <h3 class="font-display text-lg font-semibold text-[color:var(--color-text)] group-hover/post:text-[color:var(--color-accent)] transition">
-                  {post.data.title}
-                </h3>
-                <p class="mt-1 text-sm text-[color:var(--color-text-dim)]">{post.data.description}</p>
-                <div class="mt-2 flex flex-wrap gap-1.5">
-                  {post.data.tags.filter((tag) => tag !== 'windows-internals-series').map((tag) => (
-                    <span class="tag">{tag}</span>
-                  ))}
-                </div>
-              </div>
-              <Icon
-                name="lucide:arrow-up-right"
-                class="w-4 h-4 text-[color:var(--color-text-muted)] group-hover/post:text-[color:var(--color-accent)] transition sm:mt-1"
-              />
-            </a>
-          ))}
-        </div>
-      </div>
-    ))}
+        </details>
+      ) : (
+        group.posts.map((post) => <PostRow post={post} />)
+      )
+    )}
   </div>
 </details>
 
@@ -119,5 +100,14 @@ const formatter = new Intl.DateTimeFormat('en-US', { year: 'numeric', month: 'sh
   }
   summary::-webkit-details-marker {
     display: none;
+  }
+  .subseries > summary:hover {
+    background: var(--color-bg-elev);
+  }
+  .subseries[open] > summary {
+    border-bottom: 1px solid var(--color-border);
+  }
+  .subseries[open] > summary .sub-chevron {
+    transform: rotate(180deg);
   }
 </style>

@@ -1,0 +1,31 @@
+---
+import { Icon } from 'astro-icon/components';
+import type { CollectionEntry } from 'astro:content';
+
+const { post } = Astro.props as { post: CollectionEntry<'blog'> };
+const formatter = new Intl.DateTimeFormat('en-US', { year: 'numeric', month: 'short', day: 'numeric' });
+---
+<a
+  href={`/blog/${post.id}/`}
+  class="border border-[color:var(--color-border)] rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-baseline gap-3 sm:gap-8 group/post hover:border-[color:var(--color-accent)]/40 transition"
+>
+  <div class="font-mono text-xs text-[color:var(--color-text-muted)] shrink-0 sm:w-28 sm:pt-1">
+    Part {post.data.seriesPart ?? '-'}
+    <div class="mt-1">{formatter.format(post.data.date)}</div>
+  </div>
+  <div class="flex-1 min-w-0">
+    <h3 class="font-display text-lg font-semibold text-[color:var(--color-text)] group-hover/post:text-[color:var(--color-accent)] transition">
+      {post.data.title}
+    </h3>
+    <p class="mt-1 text-sm text-[color:var(--color-text-dim)]">{post.data.description}</p>
+    <div class="mt-2 flex flex-wrap gap-1.5">
+      {post.data.tags.filter((tag) => tag !== 'windows-internals-series').map((tag) => (
+        <span class="tag">{tag}</span>
+      ))}
+    </div>
+  </div>
+  <Icon
+    name="lucide:arrow-up-right"
+    class="w-4 h-4 text-[color:var(--color-text-muted)] group-hover/post:text-[color:var(--color-accent)] transition sm:mt-1"
+  />
+</a>
