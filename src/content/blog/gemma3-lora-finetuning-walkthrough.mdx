@@ -1,6 +1,6 @@
 ---
-title: "Gemma 3 LoRA fine-tuning: knobs and a Colab run"
-description: "Fine-tune unsloth/gemma-3-4b-it with LoRA on a small ShareGPT-style dataset: ML concepts for security practitioners, what the settings mean, and a full Unsloth Colab walkthrough."
+title: "Gemma 3 LoRA fine-tuning, the settings explained, with a Colab run"
+description: "Fine-tune unsloth/gemma-3-4b-it with LoRA on a small ShareGPT-style dataset. Plain-language ML terms for security practitioners, what each setting does, and a full Unsloth Colab walkthrough."
 date: 2026-12-08
 parentSeriesSlug: "attacking-ai"
 parentSeriesTitle: "AI"
@@ -13,119 +13,101 @@ tags: ["ai", "llm", "lora", "fine-tuning", "unsloth", "colab"]
 
 > Lab notes from controlled training environments. Fine-tune only models and datasets with proper rights to use. The sample JSONL is synthetic methodology Q&A, not client data.
 
-[PyRIT](/blog/pyrit-introduction/) covers attacking deployed chat models. Fine-tuning is the complementary skill: same GPU habits, different objective. The Colab notebook below assumes little ML background; the vocabulary section defines terms that appear in Unsloth docs and in this write-up.
+[PyRIT](/blog/pyrit-introduction/) covers attacking deployed chat models. Fine-tuning is the other side of the coin. Instead of attacking a model, you change how it behaves. The Colab notebook below assumes no machine learning background. The vocabulary section explains every term you will meet.
 
-The walkthrough uses `unsloth/gemma-3-4b-it` with fifteen lines of ShareGPT-style methodology Q&A.
+I use `unsloth/gemma-3-4b-it` and fifteen lines of ShareGPT-style methodology Q&A.
 
 ## Vocabulary
 
-The sections below define words that appear in Unsloth notebooks, Hugging Face docs, and the rest of this post. Names map to concrete artefacts in the Colab run.
+You do not need any machine learning background for this post. These are the words you will see in the notebook, in plain terms. Skim it now and come back when a term in a later section is unclear.
 
-### Model files and naming
+### The model and its files
 
-**Weights** (also called **parameters**) are the adjustable numbers inside the neural network. The model is a large graph of additions and multiplications; each connection has a weight that scales its input. Training nudges those numbers so outputs match the examples in the dataset. At inference time the weights stay fixed except for the small LoRA slice that this notebook trains. There is no separate database of facts: behaviour is encoded entirely in those numbers spread across billions of entries for Gemma 4B.
+A **model** is a big file of numbers that turns text in into text out. Nobody wrote its rules by hand. The numbers were tuned by showing it a huge amount of text.
 
-**Hugging Face** hosts pretrained **checkpoints**: files that store all those weights after someone else already trained them, not Python source code. `FastModel.from_pretrained("unsloth/gemma-3-4b-it")` downloads that checkpoint into GPU or CPU memory.
+**Weights** are those numbers. A "4B" model has about four billion of them. Training changes the weights a little at a time until the model's answers look like the examples you gave it. The model does not keep a list of facts anywhere. What it knows is spread across all the weights.
 
-**Base model** learns text completion: continue a paragraph in the same style. **Instruct model** adds **alignment** training so the network answers in chat turns and follows instructions. The `-it` in `gemma-3-4b-it` marks instruct. An **instruct-only** release in vendor docs means chat-ready weights, not raw completion-only weights.
+A **checkpoint** is a saved copy of a model's weights, like a snapshot of a VM. Someone else trains the model, saves the snapshot and uploads it. You download it and start from there. `gemma-3-4b-it` is one of these snapshots.
 
-**4B** means roughly four billion numeric weights inside the network. **Frozen** means those downloaded weights are held fixed during this notebook; training does not rewrite them.
+**Hugging Face** is a website that hosts model snapshots, a bit like GitHub for models. When the notebook runs `FastModel.from_pretrained("unsloth/gemma-3-4b-it")`, it downloads the snapshot and loads it into the GPU's memory so it can be used. "Pretrained" only means someone already did the first round of training.
 
-**Adapter** (LoRA weights) is a separate small weight file trained on top. Saving `gemma-3/` writes adapter plus tokenizer config, not a full duplicate of the 4B checkpoint unless weights are **merged** in a later step.
+A **base model** only continues text. Give it the start of a sentence and it writes what probably comes next. It does not answer questions. An **instruct model** got extra training so it replies like an assistant and follows instructions. That extra training is sometimes called **alignment**. The `-it` in `gemma-3-4b-it` means instruct. We start from the instruct version because it already behaves like a chatbot.
 
-### Inside the network (plain terms)
+**Frozen** means we do not change those four billion weights during this run.
 
-A **transformer** is the architecture family Gemma uses. The network is a **stack** of repeated **layers** (blocks). Each block typically contains self-attention, then an **MLP** (feed-forward) sublayer, with normalisation steps between them.
+An **adapter** is a small extra set of weights added on top of the frozen model. Only the adapter is trained, so it is small and quick. When you save the result you get the adapter and tokenizer files. You do not get a second copy of the 4B model.
 
-**Decoder-only** means the model generates text left to right and, during training, each position may only attend to earlier tokens in the same sequence, not future ones. That constraint is **causal** (or **masked**) attention. Encoder-only and encoder–decoder models use other layouts; Gemma chat is decoder-only.
+### How text becomes numbers
 
-**Self-attention** is not a separate training method. It is a sublayer that runs on every **forward pass**. For each token position, it scores how much every other allowed position in the sequence should influence the representation at this position. Those scores are **attention weights** for this input (computed on the fly). They must not be confused with **checkpoint weights**, the billions of stored parameters that training updates.
+A **token** is a small piece of text, often part of a word. The model reads and writes tokens, not letters or whole words.
 
-Example: in “RoE forbids denial of service,” the position for “denial” can score “RoE” and “forbids” highly even though they are not neighbours. Older **RNN** / **LSTM** models carried a fixed hidden state forward step by step; transformers link distant tokens in one block, up to **`max_seq_length`**, which is why longer context uses more **VRAM**.
+The **tokenizer** converts text into tokens and each token into a number called a **token ID**. The **vocabulary** is the fixed list of tokens the model knows.
 
-**Forward pass** runs token IDs through the stack to produce **logits** for the next token. **Inference** repeats forward passes, appending one sampled token each time. **Next-token prediction** is the training target throughout SFT.
+A **chat template** is the exact layout the model expects for a conversation. It marks who is talking, the user or the model. Gemma uses markers like `<start_of_turn>user`. `apply_chat_template` builds that layout from a list of messages.
 
-### Concepts related to self-attention
+`<bos>` is a special token that marks the start of the text. If it appears twice, training gets confused.
 
-**Embedding layer** maps each token ID to a vector (a list of numbers). Self-attention operates on those vectors, not on raw IDs. The embedding vectors are themselves learned **weights**.
+**JSONL** is a text file with one JSON object per line. **ShareGPT format** is a JSON layout for conversations. Each message has a `from` field (`system`, `human` or `assistant`) and a `value` field with the text.
 
-**Query, key, value (Q, K, V)** are three derived vectors per position used inside attention. Informally: **key** is “what this position offers,” **query** is “what this position is looking for,” and the match between query and keys yields attention scores; **value** is the content mixed according to those scores. Textbooks use the Q/K/V names; Unsloth notebooks expose them only indirectly via `finetune_attention_modules`.
+### Inside the model, just enough
 
-**Multi-head attention** runs several independent attention patterns in parallel (**heads**), then combines them. One head might emphasise syntax links, another topical links; all are learned from data rather than hand rules.
+Gemma is a **transformer**. That is a stack of identical **layers**. Each layer has two parts. An **attention** part and a feed-forward part called an **MLP**.
 
-**MLP** (feed-forward) sublayer: after attention mixes information across positions, the MLP transforms each position’s vector on its own (same formula at every position, different weights). Attention spreads context; MLP refines local representation. LoRA can attach to both attention and MLP linear maps (`finetune_mlp_modules`).
+**Self-attention** lets every token look at the other tokens in the input and decide which ones matter. In "RoE forbids denial of service", the token for "denial" can look back at "RoE" and "forbids" even though they are not next to it. This is how the model keeps track of context. Do not confuse attention scores with weights. Attention scores are worked out fresh for each input. Weights are the stored numbers that training changes.
 
-**Cross-attention** appears in encoder–decoder models (decoder attends to encoder outputs). Decoder-only Gemma does not use cross-attention for standard chat; every token attends only within the current sequence (self-attention).
+The **context window** is the most text the model can look at in one go. In the notebook it is set with `max_seq_length`. Longer input needs more GPU memory.
 
-**Positional information** tells the model where a token sits in the sequence (order is not implicit in the embedding alone). Modern models use schemes such as **RoPE** (rotary position embedding) inside attention; no separate step is required in the notebook, but `max_seq_length` still caps how far apart positions can interact in one run.
+A **forward pass** is one run of the input through all the layers to get a guess for the next token. **Inference** means using the model to get answers, as opposed to training it. "Inference time" just means the moment you are asking it questions. The model writes an answer by repeating the forward pass and adding one token each time.
 
-**KV cache** (inference optimisation): when generating token by token, key and value vectors for earlier positions need not be recomputed each step. Serving frameworks cache them. Training in this Colab notebook recomputes the full sequence each forward and does not require manual cache handling.
+### Training words
 
-**Context window** means the maximum tokens in one forward pass (`max_seq_length` in the loader). **Attention** cost grows sharply with window length, which is why Colab runs use 2048 rather than extremely long contexts unless hardware allows it.
+**Fine-tuning** means continuing to train a finished model on your own examples. **Full fine-tuning** changes every weight. **PEFT** (parameter-efficient fine-tuning) changes only a small part. Here that small part is the LoRA adapter.
 
-### Text into numbers
+**SFT** (supervised fine-tuning) means training on examples where the correct answer is already written. The model is asked to predict each next token of that answer. Nothing else is added on top. This notebook does not use RLHF, reward models or PPO. Those are other training methods some vendors use after SFT.
 
-**Tokenizer** (SentencePiece for Gemma) maps text to **token IDs**. A **token** is usually a subword fragment, not one English word. **Vocabulary** is the fixed list of allowed tokens.
+**Loss** is a score for how wrong the model's guesses are. Lower is better. The trainer prints it at every step. Low loss on training text does not mean the model gives correct answers to new questions.
 
-**Chat template** is the exact string pattern for roles (user vs model). Gemma 3 uses markers like `<start_of_turn>user`. **`apply_chat_template`** builds that string from structured messages.
+To learn from a mistake, the trainer works backwards from the loss to see how each weight should change. That step is called **backpropagation** and the sizes of the changes are the **gradients**. The **optimizer** (AdamW here) applies them. Only the adapter weights get changed.
 
-**`<bos>`** (beginning of sequence) is a special start token. Doubling it can confuse training if both the formatter and the trainer add one.
+**VRAM** is the GPU's memory. **OOM** means out of memory, so the GPU ran out. A **batch** is how many training examples go through together. **Gradient accumulation** runs several small batches before making one update. The **effective batch size** is `per_device_train_batch_size` times `gradient_accumulation_steps`.
 
-**JSONL** is one JSON object per line. **ShareGPT format** uses a `conversations` list with `from` (`human`, `assistant`, `system`) and `value` (text). Unsloth normalises that layout before training.
+The **learning rate** is how big each update is. **Warmup** starts with small updates and ramps up. The **scheduler** (`linear` here) shrinks the updates over time. **Weight decay** is a small penalty that stops weights growing too large. `max_steps` is the number of updates. `num_train_epochs` is the number of full passes over the dataset, which is the other way to set how long to train.
 
-### Training workflow
+**`train_on_responses_only`** tells the trainer to score only the assistant's answers and ignore the user's question. That way the model learns to answer, not to copy questions. `instruction_part` and `response_part` are the text markers it uses to tell the two apart.
 
-**Fine-tuning** continues training on a custom dataset. **Full fine-tuning** updates every weight. **PEFT** (parameter-efficient fine-tuning) updates only a small part; here that part is **LoRA**.
-
-**SFT** (supervised fine-tuning) uses rows where the desired assistant answer is already written. **Causal language modeling** trains by predicting each next token left to right. There is no separate **classifier head**.
-
-**Label** here means the token sequence in the assistant reply. **Loss** (cross-entropy) measures how wrong next-token guesses are; the trainer prints an average **loss** per step. Lower loss on training text does not guarantee correct facts on new questions.
-
-This notebook does **not** use **RLHF**, a **reward model**, or **PPO** (reinforcement learning from human feedback). Those are different post-training stages used by some vendors; this run is only SFT on JSONL.
-
-**Forward pass** computes predictions. **Backpropagation** sends error backward to compute **gradients** (how each trainable weight should move). The **optimizer** (AdamW, via `adamw_8bit`) applies those gradients. Only LoRA weights receive optimizer updates.
-
-**VRAM** is GPU memory. **OOM** (out of memory) means the GPU ran out. **Batch** is how many training sequences are processed together per forward. **Gradient accumulation** runs several small forwards, then one optimizer step; **effective batch size** is `per_device_train_batch_size` times `gradient_accumulation_steps`.
-
-**Learning rate** controls step size per update. **Warmup** ramps rate up early. **LR scheduler** (`linear` here) shrinks rate over time. **Weight decay** mildly penalises large weights. **`max_steps`** counts optimizer updates; **`num_train_epochs`** counts full passes over the whole dataset instead.
-
-**`train_on_responses_only`** (**label masking**) sets loss to zero on user-turn tokens so the model is scored only on assistant replies. **`instruction_part`** and **`response_part`** are the string markers that separate those spans for masking.
-
-**Overfitting** means memorising training wording. **Generalisation** means handling rephrased prompts. An **eval split** would be held-out rows for testing; this lab omits that.
+**Overfitting** means the model memorised the training wording. **Generalisation** means it copes with the same question asked in different words. An **eval split** is a set of rows kept aside for testing. This lab does not have one.
 
 ### LoRA and quantisation
 
-**LoRA** freezes a large weight matrix W and learns a small product **B×A** added to W. **Rank `r`** is the inner size of that product (adapter capacity). **Low-rank** means far fewer trainable numbers than full W.
+**LoRA** leaves the big weight matrix alone. It learns two small matrices, A and B, and adds their combined effect on top. Think of patching a program with a small hook instead of rewriting the whole binary. **Rank** (`r`) is how big those small matrices are. A bigger rank gives the adapter more room to learn. **`lora_alpha`** is how strongly the adapter's effect is added. `lora_alpha` divided by `r` is the usual number to watch.
 
-**`lora_alpha`** scales how strongly the adapter contributes when combined with the base weights at inference (**merge** applies base plus scaled adapter). **`lora_alpha / r`** is a common tuning ratio.
-
-**Quantisation** stores weights in fewer bits to save VRAM. **`load_in_4bit`** uses four-bit storage for the base checkpoint via **`bitsandbytes`**. **`load_in_8bit`** is a less aggressive compression reference.
+**Quantisation** means storing weights with fewer bits so they take less memory. `load_in_4bit` stores the base model in 4 bits using the `bitsandbytes` library. `load_in_8bit` is the milder 8-bit version.
 
 ### Generation settings
 
-**Logits** are raw scores per vocabulary token. **Softmax** turns logits into probabilities. **Sampling** picks the next token from that distribution (not always the single highest).
+For each next token the model scores every token in its vocabulary. Those raw scores are called **logits**. **Softmax** turns them into probabilities. **Sampling** picks one token using those probabilities, so it is not always the top one.
 
-**`temperature`** flattens or sharpens probabilities before sampling. **`top_k`** keeps only the k highest-probability tokens. **`top_p`** (nucleus) keeps the smallest set whose cumulative probability exceeds p.
+**`temperature`** controls randomness. Lower is steadier and higher is more varied. **`top_k`** limits the choice to the k most likely tokens. **`top_p`** limits it to the smallest group of tokens whose probabilities add up to p.
 
-**`max_new_tokens`** caps how many tokens may be generated after the prompt. **`hallucination`** means confident text that is not grounded in training or retrieved facts.
+**`max_new_tokens`** is the longest answer allowed. A **hallucination** is a confident answer that is not based on anything real.
 
 ### Python libraries in the notebook
 
 | Name | What it does |
 |------|----------------|
-| `transformers` | Loads model and tokenizer; runs `generate` |
-| `datasets` | Reads JSONL; `.map()` builds the `text` column |
-| `peft` | Implements LoRA attachment and adapter IO |
-| `trl` | Supplies `SFTTrainer` / `SFTConfig` training loop |
-| Unsloth | Faster training code, Gemma chat helpers, response-only masking |
-| PyTorch (`torch`) | Tensor math on GPU |
-| `bitsandbytes` | 4-bit / 8-bit weight loading |
+| `transformers` | Loads the model and tokenizer and runs `generate` |
+| `datasets` | Reads the JSONL and builds the `text` column |
+| `peft` | Attaches the LoRA adapter and saves it |
+| `trl` | Provides `SFTTrainer`, the training loop |
+| Unsloth | Faster training, Gemma chat helpers, answer-only scoring |
+| PyTorch (`torch`) | The math engine that runs on the GPU |
+| `bitsandbytes` | Loads the model in 4-bit or 8-bit |
 
-Tracebacks: read the last error line, then the first frame pointing into the notebook. **`unsloth_zoo`** version mismatch with pinned **`transformers`** / **`trl`** is a frequent Colab install failure.
+When something fails, read the last line of the error first, then the first line that points into your notebook. A version mismatch between `unsloth_zoo` and the pinned `transformers` or `trl` is a common install failure on Colab.
 
-## Checkpoint vs adapter (how this run fits together)
+## Base model plus adapter
 
-The Colab notebook downloads an **instruct checkpoint** (`gemma-3-4b-it`) that is already chat-aligned, then trains a **LoRA adapter** on fifteen methodology Q&A rows while keeping the checkpoint **frozen**. That is **PEFT**, not full fine-tuning of four billion weights.
+The notebook downloads the instruct snapshot, `gemma-3-4b-it`, which already behaves like a chatbot. It then trains a small LoRA adapter on fifteen methodology Q&A rows. The four billion original weights stay frozen. This is PEFT, not full fine-tuning.
 
 <figure class="blog-figure-wide" style="margin:1.75rem 0;">
 <svg viewBox="0 0 720 300" role="img" aria-label="LoRA adds a small trainable adapter beside the frozen base weights" style="width:100%; height:auto; max-width:720px; display:block; margin:0 auto; font-family:ui-monospace,SFMono-Regular,Menlo,monospace;">
@@ -163,34 +145,34 @@ The Colab notebook downloads an **instruct checkpoint** (`gemma-3-4b-it`) that i
 <figcaption style="text-align:center; font-size:0.8rem; color:var(--color-text-muted); margin-top:0.6rem;">h = W·x + (α/r)·B·A·x. Only A and B receive gradients during SFT; the 4B base stays fixed, so the trained file is just the small adapter.</figcaption>
 </figure>
 
-Training adjusts LoRA so **next-token prediction** matches assistant spans in the JSONL. **Inference** loads the same checkpoint plus trained adapter, formats a new user message with the **chat template**, and calls **`generate`** until **`max_new_tokens`** or a stop token.
+Training adjusts the adapter until the model's guess for each next token matches the assistant answers in the JSONL. When you ask a question later, the notebook loads the same snapshot plus the trained adapter, wraps your question in the chat format and calls `generate`. It stops at `max_new_tokens` or at the model's own stop marker.
 
-## Exposure count on fifteen rows
+## How often the model sees each row
 
-With `per_device_train_batch_size=2`, `gradient_accumulation_steps=4`, and `max_steps=30`, the **effective batch size** is eight and the dataloader revisits rows many times (on the order of sixteen exposures per line). Loss can fall while **paraphrased** test prompts still fail; that pattern indicates **overfitting**, not reliable policy learning. Larger real datasets should use more rows, **`num_train_epochs`**, and often a lower **learning rate** (for example `2e-5`).
+The settings are `per_device_train_batch_size=2`, `gradient_accumulation_steps=4` and `max_steps=30`. Each update uses 8 rows (2 times 4) and there are 30 updates, so the model sees 240 rows. The file only has 15, so it sees each row about 16 times. Loss can drop while reworded questions still get wrong answers. That is overfitting, which means memorising instead of learning. On a real dataset use more rows, `num_train_epochs` and often a lower learning rate such as `2e-5`.
 
-## Default hyperparameters (what each cell sets)
+## Default settings
 
-| Setting | Value | Role |
+| Setting | Value | What it does |
 |---------|-------|------|
-| `max_seq_length` | 2048 | Max tokens per training/inference sequence |
-| `load_in_4bit` | True | Quantised base weights for VRAM |
-| `r` / `lora_alpha` | 8 / 8 | LoRA capacity and scale (`alpha/r` = 1) |
-| `max_steps` | 30 | Optimizer updates (not full epochs) |
-| `learning_rate` | 2e-4 | Step size for LoRA weights |
-| `warmup_steps` | 5 | Learning rate ramp at start |
-| `lr_scheduler_type` | linear | Decay learning rate to zero |
-| `max_new_tokens` | 128 | Generation length cap at inference |
-| `temperature` | 0.3 | Sampling randomness (lower = steadier) |
-| `top_k` / `top_p` | 64 / 0.95 | Limit which tokens sampling may choose |
+| `max_seq_length` | 2048 | Longest input the model handles at once, in tokens |
+| `load_in_4bit` | True | Compresses the base model so it fits in GPU memory |
+| `r` / `lora_alpha` | 8 / 8 | Size and strength of the adapter (a 1:1 ratio) |
+| `max_steps` | 30 | Number of weight updates, not full passes over the data |
+| `learning_rate` | 2e-4 | How big each update is |
+| `warmup_steps` | 5 | Start with small updates, then ramp up |
+| `lr_scheduler_type` | linear | Shrink the updates steadily to zero |
+| `max_new_tokens` | 128 | Longest answer allowed |
+| `temperature` | 0.3 | Randomness of the answer, lower is steadier |
+| `top_k` / `top_p` | 64 / 0.95 | Limit which tokens the model can pick from |
 
-For controlled experiments, change one row in this table per run and log **loss** plus two prompts (one from JSONL, one paraphrased).
+For a controlled experiment, change one row of this table per run. Log the loss and two test questions, one from the JSONL and one reworded.
 
 ---
 
 ## Colab walkthrough
 
-Run the cells in order on a clean runtime after install unless selectively re-executing a subset.
+Run the cells in order on a fresh runtime. Go back only to rerun a single cell.
 
 <figure class="blog-figure-wide" style="margin:1.75rem 0;">
 <svg viewBox="0 0 760 170" role="img" aria-label="End to end Colab fine-tuning pipeline" style="width:100%; height:auto; max-width:760px; display:block; margin:0 auto; font-family:ui-monospace,SFMono-Regular,Menlo,monospace;">
@@ -217,7 +199,7 @@ Run the cells in order on a clean runtime after install unless selectively re-ex
 
 ### 1. Install dependencies
 
-Colab ships a fixed PyTorch build, so the install cell selects a matching `xformers` wheel and pins `transformers`, `trl`, `peft`, `bitsandbytes`, and `unsloth_zoo`. Ad-hoc upgrades mid-notebook often break imports; the template pins stay in place unless a traceback points at a known fixed version.
+Colab comes with a fixed version of PyTorch. The install cell picks a matching `xformers` build and pins the versions of `transformers`, `trl`, `peft`, `bitsandbytes` and `unsloth_zoo`. I leave the pins alone. Upgrading one package mid-notebook often breaks the imports. Change a pin only when an error message tells you which version fixes it.
 
 ```python
 %%capture
@@ -244,7 +226,7 @@ else:
 
 ### 2. Write the ShareGPT-style dataset
 
-Writes **JSONL** (one JSON object per line). Each object holds a **ShareGPT** `conversations` list: `system` sets behaviour, `human` is the user question, `assistant` is the target answer used as the **label** during **SFT**. Fifteen synthetic penetration-testing methodology pairs make **overfitting** easy to observe in one short **train**. Production work needs more rows and paraphrased variants of the same policy.
+This cell writes the training data to a file. The format is JSONL, one JSON object per line. Each line is one conversation in ShareGPT format. It has a `system` message that sets the rules, a `human` message with the question, and an `assistant` message with the answer we want the model to learn. The fifteen rows are made-up penetration testing methodology questions. With so few rows you can watch overfitting happen in one short run. Real work needs many more rows, with each policy asked in several different wordings.
 
 ```python
 data = """{"conversations":[{"from":"system","value":"You answer questions about authorized penetration testing methodology. Stay factual, cite no live client names, and refuse work that sounds out of scope or illegal."},{"from":"human","value":"What belongs in a rules of engagement (RoE) document before testing starts?"},{"from":"assistant","value":"RoE should define in-scope IPs, hostnames, apps, and environments; explicit out-of-scope systems; allowed techniques and forbidden actions (e.g. denial of service, social engineering unless approved); testing windows and time zones; emergency stop contacts; data handling for credentials and PII; and success criteria for the engagement."}]}
@@ -269,7 +251,7 @@ with open("/content/methodology_sharegpt.jsonl", "w", encoding="utf-8") as f:
 print("File saved successfully!")
 ```
 
-Preview:
+Quick check of the first two rows.
 
 ```python
 import json
@@ -284,7 +266,7 @@ rows
 
 ### 3. Load base model and tokenizer
 
-Downloads the **instruct checkpoint** and **tokenizer** from Hugging Face. `load_in_4bit=True` enables **quantised** base weights (`bitsandbytes`) so the 4B model fits **VRAM**. `max_seq_length=2048` sets the **context** token cap. `full_finetuning=False` keeps the run on **PEFT** / LoRA rather than updating every weight. **OOM** here usually calls for a shorter `max_seq_length` or a larger GPU.
+This downloads the instruct model and its tokenizer from Hugging Face. `load_in_4bit=True` stores the model in a compressed form so the 4B model fits in GPU memory. `max_seq_length=2048` caps how much text the model sees at once. `full_finetuning=False` means we train a small adapter and leave the rest alone. If you hit an out of memory error here, lower `max_seq_length` or use a bigger GPU.
 
 ```python
 from unsloth import FastModel
@@ -301,7 +283,7 @@ model, tokenizer = FastModel.from_pretrained(
 
 ### 4. Attach LoRA
 
-`get_peft_model` uses **peft** to insert **LoRA** into **attention** and **MLP** language modules (`r` and `lora_alpha` set adapter size and scale). Vision flags stay false for text-only data. Unsloth prints **trainable** parameter count; that count should be a small fraction of total parameters before training starts.
+This attaches the LoRA adapter. It adds small trainable layers to the attention and feed-forward parts of the language model. `r` and `lora_alpha` set the size and strength of the adapter. The vision flags stay off because the data is text only. Unsloth prints how many parameters are trainable. That should be a tiny fraction of the total.
 
 ```python
 model = FastModel.get_peft_model(
@@ -320,7 +302,7 @@ model = FastModel.get_peft_model(
 
 ### 5. Prepare data for SFT
 
-`get_chat_template` selects the Gemma 3 **chat template**. `standardize_data_formats` maps ShareGPT roles. `formatting_prompts_func` renders each conversation into one string in the `text` column for **SFTTrainer** (`trl`). Stripping `<bos>` avoids duplicating the beginning-of-sequence token during **collation** (batch assembly). Inspect one `dataset[i]["text"]` row before training.
+This turns each conversation into one string of text in the Gemma chat format. `get_chat_template` picks that format. `standardize_data_formats` converts the ShareGPT roles into the names the format expects. `formatting_prompts_func` builds the `text` column that the trainer reads. We strip the `<bos>` start marker because the trainer adds its own, and two of them confuse training. Print one `dataset[i]["text"]` row before training to see exactly what the model will learn from.
 
 ```python
 from unsloth.chat_templates import get_chat_template, standardize_data_formats
@@ -330,7 +312,7 @@ tokenizer = get_chat_template(tokenizer, chat_template="gemma-3")
 
 dataset = load_dataset(
     "json",
-    data_files="methodology_sharegpt.jsonl",
+    data_files="/content/methodology_sharegpt.jsonl",
     split="train",
 )
 dataset = standardize_data_formats(dataset)
@@ -350,7 +332,7 @@ dataset = dataset.map(formatting_prompts_func, batched=True)
 
 ### 6. Train with SFTTrainer
 
-`SFTConfig` holds **hyperparameters** (batch size, **learning rate**, `max_steps`, **optimizer**). `SFTTrainer` runs the training loop: **forward pass**, **loss**, **backpropagation**, optimizer step. `train_on_responses_only` applies **label masking** so **loss** applies only after `response_part` (`<start_of_turn>model`). Declining **loss** on fifteen rows still does not prove **generalisation** on reworded prompts.
+This runs the training. `SFTConfig` holds the settings such as batch size, learning rate and number of steps. `SFTTrainer` runs the loop. For each batch it makes the model guess the next token, measures how wrong it was (the loss), works out how to adjust the weights, and updates them. `train_on_responses_only` tells the trainer to score only the assistant's answers and ignore the user's question. The loss should fall. A falling loss on fifteen rows still does not prove the model handles reworded questions.
 
 ```python
 from trl import SFTTrainer, SFTConfig
@@ -386,11 +368,11 @@ trainer = train_on_responses_only(
 trainer_stats = trainer.train()
 ```
 
-On larger data, prefer `num_train_epochs` with a lower learning rate instead of copying `max_steps=30`.
+With a bigger dataset, use `num_train_epochs` and a lower learning rate instead of copying `max_steps=30`.
 
 ### 7. Inference
 
-`apply_chat_template` with `add_generation_prompt=True` ends the prompt ready for the model turn. `generate` runs **autoregressive** **sampling** with `temperature`, `top_k`, and `top_p`. `TextStreamer` prints tokens as they are produced. At least one test prompt should be paraphrased relative to JSONL to check **overfitting**.
+This asks the model a question. `add_generation_prompt=True` ends the prompt at the point where the model should start answering. `generate` writes the answer one token at a time. `temperature`, `top_k` and `top_p` control how random the choices are. `TextStreamer` prints the tokens as they appear. Use at least one test question that is worded differently from the training data. That is how you spot overfitting.
 
 ```python
 messages = [{
@@ -419,7 +401,7 @@ _ = model.generate(
 
 ### 8. Save adapters
 
-`save_pretrained` writes **LoRA adapter** weights and tokenizer files to `gemma-3/`. That folder is not a full merged 4B **checkpoint** unless **merge** is run elsewhere. Record base model id and Unsloth version for reproducibility.
+This saves the adapter and tokenizer files to a `gemma-3/` folder. It is not a full copy of the 4B model. To get one file with everything in it, you need a separate merge step. Write down the base model name and the Unsloth version so you can reproduce the run.
 
 ```python
 model.save_pretrained("gemma-3")
@@ -430,8 +412,8 @@ tokenizer.save_pretrained("gemma-3")
 
 ## Limits
 
-A successful run demonstrates LoRA attachment, correct chat formatting, masked user spans in the loss, and generation aligned with training tone on similar prompts. That does not qualify the adapter for client-facing advisory use. Fifteen synthetic methodology rows are not organisational rules of engagement, there is no held-out eval set, and low training loss can coexist with incorrect guidance on novel prompts.
+A successful run shows that the adapter attached, the chat format was right, and the model picked up the tone of the training answers. That does not make it safe to give advice to clients. Fifteen made-up rows are not anyone's real rules of engagement. There is no test set. Low training loss can sit next to wrong answers on new questions.
 
-Deployment should add retrieval over authoritative documents, human review on high-risk replies, and adversarial testing of the live endpoint.
+If you deploy something like this, add retrieval over trusted documents, have a human review risky answers, and test the live endpoint adversarially.
 
-The Hugging Face [LLM course](https://huggingface.co/learn) chapters 1 through 3 cover tokenisers and fine-tuning fundamentals. Unsloth Gemma notebooks track API changes when this post ages. Beyond the lab, one hyperparameter change per rerun and loss logged with two fixed prompts (one from JSONL, one paraphrased) keeps cause and effect traceable.
+The Hugging Face [LLM course](https://huggingface.co/learn) chapters 1 to 3 cover tokenizers and fine-tuning basics. Unsloth keeps its Gemma notebooks up to date as the API changes. When you rerun, change one setting at a time and log the loss plus two fixed test questions, one from the JSONL and one reworded. That keeps cause and effect clear.
