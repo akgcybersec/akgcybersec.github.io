@@ -127,6 +127,42 @@ Tracebacks: read the last error line, then the first frame pointing into the not
 
 The Colab notebook downloads an **instruct checkpoint** (`gemma-3-4b-it`) that is already chat-aligned, then trains a **LoRA adapter** on fifteen methodology Q&A rows while keeping the checkpoint **frozen**. That is **PEFT**, not full fine-tuning of four billion weights.
 
+<figure class="blog-figure-wide" style="margin:1.75rem 0;">
+<svg viewBox="0 0 720 300" role="img" aria-label="LoRA adds a small trainable adapter beside the frozen base weights" style="width:100%; height:auto; max-width:720px; display:block; margin:0 auto; font-family:ui-monospace,SFMono-Regular,Menlo,monospace;">
+  <defs>
+    <marker id="lora-ar" markerWidth="9" markerHeight="9" refX="7" refY="4.5" orient="auto"><path d="M0,0 L9,4.5 L0,9 z" style="fill:var(--color-text-muted);"/></marker>
+    <marker id="lora-ara" markerWidth="9" markerHeight="9" refX="7" refY="4.5" orient="auto"><path d="M0,0 L9,4.5 L0,9 z" style="fill:var(--color-accent);"/></marker>
+  </defs>
+  <rect x="24" y="128" width="64" height="44" rx="6" style="fill:var(--color-bg-card); stroke:var(--color-border-strong);"/>
+  <text x="56" y="155" text-anchor="middle" style="fill:var(--color-text); font-size:16px;">x</text>
+  <rect x="180" y="46" width="190" height="74" rx="8" style="fill:var(--color-bg-elev); stroke:var(--color-border-strong);"/>
+  <text x="275" y="78" text-anchor="middle" style="fill:var(--color-text-dim); font-size:15px;">W  base weights</text>
+  <text x="275" y="99" text-anchor="middle" style="fill:var(--color-text-muted); font-size:12px;">4B, frozen (no updates)</text>
+  <rect x="180" y="192" width="86" height="60" rx="8" style="fill:var(--color-bg-card); stroke:var(--color-accent);"/>
+  <text x="223" y="217" text-anchor="middle" style="fill:var(--color-accent); font-size:15px;">A</text>
+  <text x="223" y="236" text-anchor="middle" style="fill:var(--color-text-muted); font-size:11px;">down r×d</text>
+  <rect x="300" y="192" width="86" height="60" rx="8" style="fill:var(--color-bg-card); stroke:var(--color-accent);"/>
+  <text x="343" y="217" text-anchor="middle" style="fill:var(--color-accent); font-size:15px;">B</text>
+  <text x="343" y="236" text-anchor="middle" style="fill:var(--color-text-muted); font-size:11px;">up d×r</text>
+  <circle cx="480" cy="150" r="22" style="fill:var(--color-bg-card); stroke:var(--color-border-strong);"/>
+  <text x="480" y="157" text-anchor="middle" style="fill:var(--color-text); font-size:20px;">+</text>
+  <rect x="580" y="128" width="116" height="44" rx="6" style="fill:var(--color-bg-card); stroke:var(--color-border-strong);"/>
+  <text x="638" y="155" text-anchor="middle" style="fill:var(--color-text); font-size:14px;">h  output</text>
+  <path d="M88,150 L150,150 L150,83 L178,83" fill="none" style="stroke:var(--color-text-muted);" stroke-width="1.5" marker-end="url(#lora-ar)"/>
+  <path d="M88,150 L150,150 L150,222 L178,222" fill="none" style="stroke:var(--color-accent);" stroke-width="1.5" marker-end="url(#lora-ara)"/>
+  <path d="M266,222 L298,222" fill="none" style="stroke:var(--color-accent);" stroke-width="1.5" marker-end="url(#lora-ara)"/>
+  <path d="M370,83 L440,83 L458,138" fill="none" style="stroke:var(--color-text-muted);" stroke-width="1.5" marker-end="url(#lora-ar)"/>
+  <path d="M386,222 L440,222 L458,166" fill="none" style="stroke:var(--color-accent);" stroke-width="1.5" marker-end="url(#lora-ara)"/>
+  <text x="430" y="205" text-anchor="middle" style="fill:var(--color-accent); font-size:11px;">× (α/r)</text>
+  <path d="M502,150 L578,150" fill="none" style="stroke:var(--color-text-muted);" stroke-width="1.5" marker-end="url(#lora-ar)"/>
+  <rect x="180" y="276" width="12" height="12" rx="2" style="fill:none; stroke:var(--color-accent);"/>
+  <text x="198" y="286" style="fill:var(--color-text-muted); font-size:11px;">trainable adapter, rank r=8</text>
+  <rect x="420" y="276" width="12" height="12" rx="2" style="fill:none; stroke:var(--color-border-strong);"/>
+  <text x="438" y="286" style="fill:var(--color-text-muted); font-size:11px;">frozen base, 4B weights</text>
+</svg>
+<figcaption style="text-align:center; font-size:0.8rem; color:var(--color-text-muted); margin-top:0.6rem;">h = W·x + (α/r)·B·A·x. Only A and B receive gradients during SFT; the 4B base stays fixed, so the trained file is just the small adapter.</figcaption>
+</figure>
+
 Training adjusts LoRA so **next-token prediction** matches assistant spans in the JSONL. **Inference** loads the same checkpoint plus trained adapter, formats a new user message with the **chat template**, and calls **`generate`** until **`max_new_tokens`** or a stop token.
 
 ## Exposure count on fifteen rows
@@ -155,6 +191,29 @@ For controlled experiments, change one row in this table per run and log **loss*
 ## Colab walkthrough
 
 Run the cells in order on a clean runtime after install unless selectively re-executing a subset.
+
+<figure class="blog-figure-wide" style="margin:1.75rem 0;">
+<svg viewBox="0 0 760 170" role="img" aria-label="End to end Colab fine-tuning pipeline" style="width:100%; height:auto; max-width:760px; display:block; margin:0 auto; font-family:ui-monospace,SFMono-Regular,Menlo,monospace;">
+  <defs><marker id="pipe-ar" markerWidth="9" markerHeight="9" refX="7" refY="4.5" orient="auto"><path d="M0,0 L9,4.5 L0,9 z" style="fill:var(--color-text-muted);"/></marker></defs>
+  <rect x="8" y="48" width="120" height="66" rx="8" style="fill:var(--color-bg-card); stroke:var(--color-border-strong);"/>
+  <text text-anchor="middle" style="fill:var(--color-text); font-size:13px;"><tspan x="68" y="74">JSONL</tspan><tspan x="68" y="92" style="fill:var(--color-text-muted); font-size:11px;">ShareGPT</tspan><tspan x="68" y="106" style="fill:var(--color-text-muted); font-size:11px;">15 rows</tspan></text>
+  <rect x="166" y="48" width="134" height="66" rx="8" style="fill:var(--color-bg-card); stroke:var(--color-border-strong);"/>
+  <text text-anchor="middle" style="fill:var(--color-text); font-size:13px;"><tspan x="233" y="76">chat template</tspan><tspan x="233" y="96" style="fill:var(--color-text-muted); font-size:11px;">mask user turns</tspan></text>
+  <rect x="338" y="40" width="190" height="82" rx="8" style="fill:var(--color-bg-elev); stroke:var(--color-accent);"/>
+  <text text-anchor="middle" style="fill:var(--color-accent); font-size:13px;"><tspan x="433" y="64">SFTTrainer</tspan></text>
+  <text text-anchor="middle" style="fill:var(--color-text-muted); font-size:11px;"><tspan x="433" y="84">forward → loss →</tspan><tspan x="433" y="98">backprop → AdamW</tspan></text>
+  <text text-anchor="middle" style="fill:var(--color-accent); font-size:11px;"><tspan x="433" y="114">updates LoRA only</tspan></text>
+  <rect x="566" y="48" width="104" height="66" rx="8" style="fill:var(--color-bg-card); stroke:var(--color-border-strong);"/>
+  <text text-anchor="middle" style="fill:var(--color-text); font-size:13px;"><tspan x="618" y="76">adapter</tspan><tspan x="618" y="96" style="fill:var(--color-text-muted); font-size:11px;">gemma-3/</tspan></text>
+  <rect x="686" y="48" width="66" height="66" rx="8" style="fill:var(--color-bg-card); stroke:var(--color-border-strong);"/>
+  <text text-anchor="middle" style="fill:var(--color-text); font-size:12px;"><tspan x="719" y="84">generate</tspan></text>
+  <path d="M128,81 L164,81" fill="none" style="stroke:var(--color-text-muted);" stroke-width="1.5" marker-end="url(#pipe-ar)"/>
+  <path d="M300,81 L336,81" fill="none" style="stroke:var(--color-text-muted);" stroke-width="1.5" marker-end="url(#pipe-ar)"/>
+  <path d="M528,81 L564,81" fill="none" style="stroke:var(--color-text-muted);" stroke-width="1.5" marker-end="url(#pipe-ar)"/>
+  <path d="M670,81 L684,81" fill="none" style="stroke:var(--color-text-muted);" stroke-width="1.5" marker-end="url(#pipe-ar)"/>
+</svg>
+<figcaption style="text-align:center; font-size:0.8rem; color:var(--color-text-muted); margin-top:0.6rem;">The run end to end: format and mask the data, train the LoRA adapter on assistant spans only, save it, then generate from a new prompt.</figcaption>
+</figure>
 
 ### 1. Install dependencies
 
