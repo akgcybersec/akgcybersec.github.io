@@ -1,6 +1,6 @@
 ---
 title: "Gemma 3 LoRA fine-tuning: knobs and a Colab run"
-description: "Fine-tune unsloth/gemma-3-4b-it with LoRA on a small ShareGPT-style dataset: what the settings mean, and a full Unsloth Colab walkthrough."
+description: "Fine-tune unsloth/gemma-3-4b-it with LoRA on a small ShareGPT-style dataset: ML concepts for security practitioners, what the settings mean, and a full Unsloth Colab walkthrough."
 date: 2026-12-08
 parentSeriesSlug: "attacking-ai"
 parentSeriesTitle: "AI"
@@ -11,102 +11,211 @@ seriesDescription: "Building and adapting LLMs: datasets, LoRA, training setting
 tags: ["ai", "llm", "lora", "fine-tuning", "unsloth", "colab"]
 ---
 
-> Lab notes from training environments I control. Fine-tune only models and datasets you have rights to use. This notebook uses public course FAQs as training text, not customer data.
+> Lab notes from training environments I control. Fine-tune only models and datasets you have rights to use. The sample JSONL below is synthetic methodology Q&A for learning, not client data.
 
-Red teaming LLMs (the [PyRIT series](/blog/pyrit-introduction/)) taught me how to break chat endpoints. I still wanted a model that answers *my* course catalog without hallucinating competitors into existence. Full weight updates on a 4B model are a waste of GPU and disk; LoRA is the part I already understood as "small adapter bolted on top." What I did not have was a plain map from notebook cells to meaning: which library owns which error, and what `lora_alpha` actually does when you turn it.
+Red teaming LLMs (the [PyRIT series](/blog/pyrit-introduction/)) taught me how to stress chat endpoints. Adapting a model is the other side of the same coin: same GPUs, different goal. I am not an ML researcher; I am a security person who needed a map from notebook cells to meaning. LoRA I could picture as a small adapter on a frozen base. The parts that actually blocked me were tokens, loss, masking, and why 30 training steps on fifteen rows behaves nothing like "the model read the doc once."
 
-This post is the Model development slice of the AI track: background, the training knobs in everyday language, then an Unsloth Colab path that fine-tunes `unsloth/gemma-3-4b-it` on a 20-line ShareGPT JSONL pack for Cyberwarfare Labs course info.
+This post is the Model development slice of the AI track. Most of the length here is ML concepts in practitioner language. The Colab cells at the end are the same notebook with commentary tied back to those ideas.
 
-## What you need before opening the notebook
+## ML concepts (if you live in security, not in papers)
 
-I am talking about prerequisites, not a CS degree. Most of the notebook is ordinary Python and library calls. These layers are roughly the order you will hit them.
+The notebook is plumbing. These sections are what I wish someone had spelled out before I chased version pins and bad data formats. Read them once, then keep the knob section open while you train.
 
-### Python you already half know
+### What a transformer is doing (without the paper)
 
-Lists and dicts carry the dataset: each row is a dict with a `conversations` list. Functions take keyword arguments (`r=8`, `lora_alpha=8`). Imports like `from unsloth import FastModel` are just loading a tool from a package. JSONL is one JSON object per line. If you have parsed Burp exports or NDJSON logs, you are fine.
+Gemma is a **decoder-only transformer**: a stack of identical-ish layers that each read the full sequence so far and emit an updated representation per token position. Two big mechanisms repeat in every layer:
 
-### Colab / Jupyter behaviour
+**Self-attention** lets each token position weigh every other position. That is how the word at the end of a question can "look back" at an acronym in the first sentence. Attention is why context length costs memory: for length L, attention material scales roughly with L² in the naive form. That is the practical reason `max_seq_length` matters more than character count in a textarea.
 
-Cells run in click order and share memory until you restart the runtime. That is why an old `max_steps` in an output cell can lie to you while the kernel still holds the new value. `!pip install` is shell; `%%capture` hides output. **Runtime → Restart** wipes state but not stale printed output on screen.
+**Feed-forward (MLP) blocks** apply the same small neural network independently at each position after attention mixes information. Attention moves context between positions; the MLP transforms what each position means locally.
 
-### Hugging Face stack (who to blame when it breaks)
+Training does not give the model a separate "understanding module." It adjusts billions of numeric knobs (weights) so that, on the training text, **next-token prediction** works well. Inference is the same forward pass, but you feed generated tokens back in and stop when you hit a length limit or end marker.
 
-| Library | Job |
-|---------|-----|
-| `transformers` | Model and tokenizer load, `generate`, `TextStreamer` |
-| `datasets` | `load_dataset`, `.map()` transforms |
-| `peft` | LoRA adapters on top of the base weights |
-| `trl` | `SFTTrainer` training loop |
-| Unsloth | Faster wrapper around the above |
+### Base model, instruct model, and what you are actually changing
 
-Traceback says `trl` → training config or data field. Says `peft` → adapter setup. Says `unsloth_zoo` → install pin mismatch (read the last line first, then walk up to the first line that is your cell).
+A **base** model is trained on huge plain text with one objective: given tokens 1…t, predict token t+1. Paste a CVE paragraph and it will happily continue in the style of the paragraph, which is not the same as answering a direct question.
 
-### ML concepts without the maths lecture
+An **instruct** model (Gemma-3-4b-**it**) starts from that base and goes through supervised fine-tuning and alignment on conversational data so it learns turn structure, refusals, and helpful tone. You still are not teaching it your private methodology in that stage; you are borrowing Google’s general chat behavior.
 
-**Tokens**: text chopped into chunks and mapped to integers. **Chat template**: the exact string format Gemma expects (`<start_of_turn>user`, etc.). **Training loop**: predict next token, measure loss, nudge weights, repeat; falling loss means something is sticking. **Epoch / batch / learning rate**: how many passes, how many examples per GPU step, how big each nudge is. **Overfitting**: memorising your 20 FAQs instead of generalising; real on tiny sets. **GPU memory**: why `load_in_4bit`, small batches, and LoRA exist; most failures are OOM.
+Your Colab run is a **second** fine-tune on top: **parameter-efficient fine-tuning (PEFT)** with LoRA. You download frozen instruct weights and train only adapter matrices plugged into attention and MLP projections. Full fine-tuning would update every weight in the 4B model each step. That needs far more VRAM and optimizer state than a T4 session offers. LoRA is the compromise that makes "I have a JSONL and a Sunday afternoon" realistic.
 
-### Reading errors (same as triage)
+Picture a golden **base image** you never rebuild, plus a **small overlay** you iterate on. Break the overlay and you delete adapters and reload the base. Break the base and you are downloading again.
 
-Last line of the traceback is the actual exception. Scan upward for the first frame that is your notebook cell, not `site-packages`. That is how I fixed the `unsloth_zoo` version skew.
+### Tokens, vocabulary, and the tokenizer
 
-If Python is rusty, a weekend on lists, dicts, functions, and files is enough. Hugging Face's [LLM course](https://huggingface.co/learn) chapters 1–3 cover tokenizers and fine-tuning without assuming ML background. Unsloth's docs mirror their example notebooks line for line. After one clean run, change one knob at a time (`lora_alpha`, `max_steps`, `temperature`) and watch loss and answers shift.
+The model never sees Unicode strings. A **tokenizer** (SentencePiece for Gemma) cuts text into **tokens**: subword pieces from a fixed **vocabulary** (tens of thousands of entries). Each token maps to an integer ID the embedding layer consumes.
 
-## The knobs, in plain language
+Tokenization is not "split on spaces." The string ` Kerberos` and `Kerberos` can tokenize differently because leading space is signal. Paths like `\\dc01\sysvol` and hex blobs often consume more tokens than the same character count in normal English. When someone says "2k context," they mean **tokens**, not words. Rough rule of thumb for English prose: about three to four characters per token, but treat that as order-of-magnitude only.
 
-Settings are grouped by when they apply. Values match the notebook below unless noted.
+During **training**, each example is a 1D sequence of token IDs, padded or truncated to `max_seq_length` (2048 here). Positions beyond the real content are masked out of loss. If your formatted chat is 3,000 tokens, the tail is **silently truncated**. You may be training on a question without its answer and wondering why loss flatlines.
 
-### When loading the model
+During **inference**, the prompt is tokenized once; then the model generates up to `max_new_tokens` additional IDs one at a time (**autoregressive** decoding). Stopping mid-sentence usually means you hit `max_new_tokens`, not that the model "ran out of knowledge."
 
-| Setting | Value | Meaning |
-|---------|-------|---------|
-| `max_seq_length` | 2048 | Longest context in tokens per forward pass. Like a max packet size. |
-| `load_in_4bit` | True | Quantised weights so the 4B model fits Colab GPU RAM. Slight precision trade for size. |
+### Chat template and why format is part of the model
 
-### LoRA adapter
+Instruct models expect a **chat template**: literal marker strings around roles. Gemma 3 uses patterns like `<start_of_turn>user` and `<start_of_turn>model`. The tokenizer’s `apply_chat_template` builds the exact byte sequence the checkpoint was aligned on.
 
-| Setting | Value | Meaning |
-|---------|-------|---------|
-| `r` (rank) | 8 | Adapter capacity: small notepad vs large notebook. |
-| `lora_alpha` | 8 | Strength knob. Effective scale is `lora_alpha / r`, so 8/8 = 1. Alpha 16 with r 8 doubles how hard the adapter pulls. |
-| `lora_dropout` | 0 | Randomly drops adapter paths during training to reduce memorisation; 0 is fastest. |
-| `random_state` | 3407 | Fixed seed for repeatable runs, like a fixed fuzzer seed. |
+If you fine-tune on the wrong shape (wrong markers, missing newlines, Bos token doubled), you are teaching the adapter to fight the base model’s habits. Loss may still drop a little, but generation feels mushy or ignores instructions. Before `trainer.train()`, print `dataset[i]["text"]` and compare to a working Unsloth example. Format debugging is boring and saves hours.
 
-### Training
+### Supervised fine-tuning (SFT) and causal language modeling
 
-| Setting | Value | Meaning |
-|---------|-------|---------|
-| `max_steps` | 30 | Optimiser updates. Each step: sample batch, compute loss, adjust. |
-| `num_train_epochs` | (off) | Alternative to `max_steps`: full passes over the dataset. |
-| `per_device_train_batch_size` | 2 | Examples per GPU step. |
-| `gradient_accumulation_steps` | 4 | Micro-batches before one update; behaves like batch 2×4 = 8 without holding 8 at once. |
-| `learning_rate` | 2e-4 | Step size. Too high oscillates; too low crawls. |
-| `warmup_steps` | 5 | Ramp learning rate from small to target. |
-| `lr_scheduler_type` | linear | Shrink rate toward zero by the last step. |
-| `weight_decay` | 0.001 | Penalty on large weights; mild anti-overfit. |
-| `optim` | adamw_8bit | Standard AdamW in a memory-cheaper form. |
+**Supervised fine-tuning** here means: every training row is a full conversation string, and the objective is **causal language modeling** on that string. For each position i in the sequence, the model sees tokens 1…i and must predict token i+1. Positions where you **mask** loss (user turns) still run through the forward pass as context; they just do not add to the error signal.
 
-With 20 examples, 30 steps, and effective batch 8, the model sees roughly 240 training examples, so each FAQ about twelve times. That is why it nails the catalog and also why it can parrot instead of reason.
+There is no separate classifier head, no reward model, no PPO loop in this notebook. You are not "labeling" good vs bad answers with a scalar. You are providing token-level targets: the assistant’s wording in your JSONL **is** the label, spread across hundreds of token decisions.
 
-### Generation (inference)
+That is powerful and limited. Powerful because the model can learn style, structure, and domain phrasing. Limited because it optimizes **likelihood of your text**, not factual correctness against the real world. If your JSONL says something wrong, SFT will bake the wrong thing in confidently.
 
-| Setting | Value | Meaning |
-|---------|-------|---------|
-| `max_new_tokens` | 64 | Cap on answer length; 64 tokens often cuts mid-sentence. Try 256 for full paragraphs. |
-| `temperature` | 1.0 | Randomness. Low (0.2–0.3) for factual Q&A; high for creative drift and hallucination risk. |
-| `top_k` | 64 | Sample only from the 64 most likely next tokens. |
-| `top_p` | 0.95 | Nucleus sampling: smallest set of tokens that cover 95% probability mass. |
+### Loss, cross-entropy, and what the printed number means
 
-`top_k` and `top_p` are guardrails on the vocabulary; `temperature` sets how adventurous sampling is inside those rails.
+At each predicted position the model outputs **logits**: one score per vocabulary entry. Softmax turns logits into a probability distribution. **Cross-entropy loss** measures how surprised the model is by the true next token. If the correct token had probability 1, loss at that position is 0. If the model spreads probability evenly across thousands of tokens, loss is high.
+
+The number you see logging each step is an aggregate (mean over unmasked positions in the batch). **Downward trend** means the adapter is aligning predictions with your training strings. It does **not** guarantee:
+
+- factual accuracy on topics not identical to training wording;
+- safe refusal on abuse prompts you never included;
+- stable behavior if you merge adapters incorrectly or run with the wrong template at inference.
+
+I treat falling loss like a scanner finding more open ports: signal that something changed, not proof the system is "secure."
+
+### Forward pass, backward pass, and gradients (intuition)
+
+**Forward pass**: token IDs flow through embeddings, all transformer layers, and a final projection to vocabulary logits. During training this happens with a batch of examples in parallel on the GPU.
+
+**Loss** compares logits to the true next tokens and produces a single scalar.
+
+**Backward pass** (backpropagation) computes how each **trainable** weight would need to move to reduce that scalar. Only LoRA parameters receive meaningful updates; base weights are frozen.
+
+A **gradient** is that sensitivity: direction and magnitude of change. The **optimizer** (AdamW here) maintains running estimates of gradient scale per parameter so one weird batch does not dominate. That is why raw learning rate is not the whole story; Adam adapts per-weight step sizes.
+
+If training prints `nan` loss, something exploded numerically (rate too high, bad data, dtype mismatch). Do not keep stepping; fix the cause.
+
+### Training only on assistant turns (label masking)
+
+In a Q&A row, the user text is **conditioning**: context the model should read before answering. The assistant text is **what you want generated** when that question appears.
+
+If you include user tokens in the loss, the trainer spends capacity predicting your questions, which you already know. Unsloth’s `train_on_responses_only` sets loss to zero on tokens before the assistant turn marker (`<start_of_turn>model` here). Only assistant continuation tokens pull the adapter.
+
+Mechanically this is **label masking** on the shift-right labels tensor. Conceptually it is the difference between grading only the exploit payload vs grading the entire PCAP including benign traffic.
+
+### Batches, effective batch size, and gradient accumulation
+
+A **batch** is how many sequences you evaluate per forward pass. Larger batches give smoother gradient estimates but cost more VRAM because attention activations scale with batch × length.
+
+`per_device_train_batch_size = 2` means two conversations per forward on one GPU.
+
+**Gradient accumulation** splits an effective batch across micro-steps. With accumulation 4, you forward two examples, accumulate grads, forward two more, repeat until four micro-batches, **then** call the optimizer once. Effective batch = 2 × 4 = **8** sequences per weight update without fitting eight long chats in memory at once.
+
+Why you care: many noisy updates from tiny batches make loss jitter; very large batches on tiny data can overfit patterns in those eight rows only. On 15 JSONL lines, effective batch 8 means each step already samples a large fraction of your world.
+
+### Steps, epochs, and how often the model sees your data
+
+An **epoch** is one complete sweep through the dataset. This notebook sets **`max_steps = 30`** instead: exactly thirty optimizer updates, regardless of epoch count.
+
+Each step pulls the next micro-batches until accumulation completes, then updates weights. With 15 rows and effective batch 8, expect **heavy resampling**. Thirty steps × eight slots ≈ **240 training exposures**, averaging roughly **sixteen looks per row**. That is cramming flashcards, not one careful read of a policy PDF.
+
+If you later grow to thousands of rows, switch mindset: use `num_train_epochs` (even 1–3), lower learning rate, and watch eval loss on held-out prompts instead of staring only at training loss.
+
+### Learning rate, warmup, scheduler, weight decay
+
+**Learning rate** scales every optimizer step. Too high: loss spikes or diverges, outputs turn to garbage. Too low: you need many more steps; on 30 steps you may see almost no change. `2e-4` is a common LoRA starting point on short runs; longer runs on bigger data often move toward `2e-5`.
+
+**Warmup** (`warmup_steps = 5`) linearly increases rate from near zero. Early gradients on a cold adapter are noisy; warmup avoids slamming weights in the first few batches.
+
+**Linear scheduler** decays rate to zero by the final step. Late updates become fine-grained tweaks. On a 30-step lab that prevents the last five steps from making oversized jumps when loss is already low.
+
+**Weight decay** nudges weights toward zero each step. Tiny adapters rarely need aggressive decay; `0.001` is a light regularizer that can marginally help generalization when you expand data later.
+
+### AdamW and `adamw_8bit`
+
+**AdamW** is Adam with decoupled weight decay. It keeps per-parameter momentum estimates of gradients so updates are scaled sensibly even when some layers get loud gradients and others stay quiet.
+
+**8-bit** optimizer states store those momentum buffers in compressed form to save VRAM. For Colab fine-tunes the math is usually indistinguishable from full-precision AdamW; the win is fitting the run at all.
+
+### LoRA: what rank and alpha actually control
+
+Full fine-tuning updates every element of huge weight matrices W. LoRA freezes W and learns a low-rank product **BA** added to W, with rank `r` much smaller than the matrix dimension. Intuition: most task-specific change lives in a **small subspace**; you do not need the full matrix degrees of freedom to nudge an instruct model toward methodology wording.
+
+**`r` (rank)** sets the inner dimension of that product. Higher r → more adapter parameters → more capacity to memorize nuance, more VRAM, faster overfit on 15 rows.
+
+**`lora_alpha`** scales the adapter contribution when merged at inference. People watch the ratio **`lora_alpha / r`**. At 8/8 = 1 you get a moderate blend. At 16/8 = 2 the same rank pushes harder into your data. If the model sounds like it is shouting your JSONL verbatim, reduce alpha or steps before you chase rank.
+
+**`lora_dropout`** randomly drops adapter edges during training, a mild regularizer. At 0 on a micro-dataset you are already in memorisation territory; dropout is not a magic fix for fifteen rows.
+
+Target modules (`finetune_attention_modules`, `finetune_mlp_modules`) mean you attach adapters to query/key/value/output projections and MLP layers inside language blocks. Vision layers stay off for this text-only lab.
+
+### Quantization (`load_in_4bit`)
+
+Four-bit loading stores base weights in a compressed numeric format so weights + activations + adapters fit in ~16 GB class GPUs. Computation often promotes to higher precision internally; the hazard is occasional instability or accuracy loss versus 16-bit base.
+
+If generation looks random immediately after load, verify CUDA, `bitsandbytes`, and Unsloth pins before you rewrite JSONL. Trying `load_in_8bit` is a fair A/B when debugging quality.
+
+### Overfitting, generalization, and eval you can do without a lab
+
+**Overfitting** here means the adapter fit idiosyncrasies of your fifteen strings (exact phrases, bullet order, your acronym choices) instead of a reusable policy. Signs:
+
+- Training loss still improves while paraphrased questions get worse answers.
+- Answers copy training sentences when you change only function words in the prompt.
+- More steps make tone harsher or more verbatim, not more helpful.
+
+Mitigations that actually help: more diverse rows (rephrase the same policy five ways), early stopping when held-out prompts degrade, lower rank or alpha, retrieval at inference so facts live in documents not weights.
+
+For anything facing users, keep human review on high-risk topics and PyRIT-style probing on the deployed endpoint.
+
+### Inference: autoregressive sampling in detail
+
+After fine-tuning, `generate` loops: forward pass → pick next token → append → forward again. Each step conditions on the entire prefix (prompt + tokens generated so far), up to model context limits.
+
+The model emits logits for the next token. **Temperature** scales logits before softmax: T&lt;1 sharpens (more greedy), T&gt;1 flattens (more random). For methodology bots I often land near **0.3** after a sanity check at 1.0.
+
+**top_k** keeps only the k highest logits, zeroing the rest before sampling. **top_p** (nucleus) keeps the smallest set whose cumulative probability exceeds p. Both remove junk tails ("the next token is `asdfgh` with 0.0001% chance"). They are complementary guardrails; many notebooks set both.
+
+Greedy decoding (always argmax) is temperature → 0 limit: deterministic but can repeat phrases. Sampling trades repeat risk for variety. Hallucinated "facts" often show up when temperature is high on a small adapter that already memorized confident tone.
+
+---
+
+## Hugging Face stack (who owns which failure)
+
+**`transformers`** loads the Gemma checkpoint, hosts the tokenizer, and runs `model.generate`. Shape errors (wrong tensor dims), tokenizer special tokens, and `max_new_tokens` / attention mask bugs show up here. If generation works in a Unsloth example but not after your edits, compare `apply_chat_template` output byte-for-byte.
+
+**`datasets`** materializes JSONL as a columnar table and runs `.map()` over rows. Wrong filename, malformed JSON lines, or a map function returning the wrong keys fails before the GPU warms up. This is the layer where "my file is gone after restart" bites if you did not re-run the write cell.
+
+**`peft`** injects LoRA adapters and handles save/load of adapter-only weights. Errors about target modules or incompatible merge usually point here, not at your text file.
+
+**`trl`** owns `SFTTrainer`: wiring dataset fields, batching, optimizer steps, logging. Mis-set `dataset_text_field`, learning rate, or step counts surface as `trl` tracebacks even though the conceptual bug is training config.
+
+**Unsloth** wraps faster training kernels, Gemma chat templates, and `train_on_responses_only`. Version skew (`unsloth_zoo`, pinned `transformers`) is the classic install failure mode on Colab.
+
+Triage like any engagement log: read the **last line** of the traceback for the exception, then scroll to the first frame inside your notebook.
+
+---
+
+## Training and inference settings (notebook values)
+
+These repeat numbers from below, with enough context to tune them deliberately.
+
+**`max_seq_length = 2048`**: caps tokens per example for training and for how much history generation can attend to. Raising it without shrinking batch invites OOM. If answers truncate, check both this and whether your **formatted** rows exceed the cap.
+
+**`load_in_4bit = True`**: quantised base weights for VRAM. First knob to question only after you verify install health and data format.
+
+**`r = 8`, `lora_alpha = 8`**: moderate capacity and scale 1. If the base model ignores your JSONL after 30 steps, try alpha 16 before jumping to r 32. If outputs parrot training, halve alpha or steps.
+
+**`lora_dropout = 0`**: acceptable for the lab; revisit if you grow the dataset and see brittle quoting.
+
+**`max_steps = 30`** with **`per_device_train_batch_size = 2`** and **`gradient_accumulation_steps = 4`**: thirty updates at effective batch 8 on fifteen rows. Expect memorisation; treat as demonstration, not production schedule.
+
+**`learning_rate = 2e-4`**, **`warmup_steps = 5`**, **`lr_scheduler_type = linear`**, **`weight_decay = 0.001`**, **`optim = adamw_8bit`**: a standard short LoRA recipe. Lengthen training later by lowering rate, not only adding steps.
+
+**Inference defaults in the walkthrough**: `max_new_tokens = 128`, `temperature = 0.3`, `top_k = 64`, `top_p = 0.95`. Raise tokens for long answers; raise temperature only when you accept more hallucination risk.
 
 ---
 
 ## Colab walkthrough: Gemma 3 + LoRA
 
-Eight steps: install, data, model, LoRA, format data, train, infer, save. Each subsection states what the cell is for, then the code.
+The cells below mirror a working Unsloth Gemma 3 notebook. Run top to bottom after a fresh runtime unless you know which cell you invalidated. Each step calls back to the ML sections above so you see *why* the cell exists, not only *what* to paste.
 
 ### 1. Install dependencies
 
-Colab needs pinned `transformers`, `trl`, and friends so Unsloth and `unsloth_zoo` agree. Outside Colab, `pip install unsloth` is usually enough.
+Unsloth sits on a fragile pin stack: `transformers`, `trl`, `peft`, `bitsandbytes`, and `unsloth_zoo` must match or import fails before you touch ML concepts. Colab ships its own PyTorch build, so the install cell branches on torch version for `xformers`. On a local venv you can often `pip install unsloth` and let it pull compatible deps; on Colab I keep the pins from the template instead of improvising upgrades mid-notebook.
 
 ```python
 %%capture
@@ -133,31 +242,26 @@ else:
 
 ### 2. Write the ShareGPT-style dataset
 
-Unsloth expects `conversations` with `from` / `value` (`human`, `assistant`, `system`). Twenty rows is tiny; it is deliberate for a course FAQ bot lab.
+SFT needs supervised pairs: a user question and an assistant answer you endorse, optionally preceded by a system string that sets policy. Unsloth accepts ShareGPT field names (`from` / `value`) and normalizes them later. Fifteen methodology rows are enough to watch loss fall fast and to see verbatim recall on held-out phrasing. When you move beyond the lab, aim for hundreds of diverse rewrites of the same policies so the model sees concepts repeated without identical sentences.
 
 ```python
-data = """{"conversations":[{"from":"system","value":"You are a cybersecurity course information assistant."},{"from":"human","value":"What is Cyberwarfare Labs?"},{"from":"assistant","value":"Cyberwarfare Labs is an online cybersecurity training platform offering hands-on courses, labs, and certifications focused on real-world offensive and defensive security skills."}]}
-{"conversations":[{"from":"system","value":"You are a cybersecurity course information assistant."},{"from":"human","value":"What is the Certified Cyber Security Engineer (CCSE) course?"},{"from":"assistant","value":"CCSE is a comprehensive penetration testing certification covering 14 security domains including web, network, cloud, mobile, and Active Directory security with hands-on labs."}]}
-{"conversations":[{"from":"system","value":"You are a cybersecurity course information assistant."},{"from":"human","value":"Who should take the CCSE course?"},{"from":"assistant","value":"CCSE is suitable for beginners to intermediate learners who want practical penetration testing and red team skills."}]}
-{"conversations":[{"from":"system","value":"You are a cybersecurity course information assistant."},{"from":"human","value":"What is Cyber Security Analyst (C3SA)?"},{"from":"assistant","value":"C3SA is a beginner-level cybersecurity course that introduces core security concepts, blue team fundamentals, and basic hands-on labs."}]}
-{"conversations":[{"from":"system","value":"You are a cybersecurity course information assistant."},{"from":"human","value":"What is Red Team Analyst (CRTA)?"},{"from":"assistant","value":"CRTA teaches red team fundamentals including reconnaissance, exploitation basics, lab setup, and adversary techniques."}]}
-{"conversations":[{"from":"system","value":"You are a cybersecurity course information assistant."},{"from":"human","value":"What is Red Team Specialist (CRTS V2)?"},{"from":"assistant","value":"CRTS V2 focuses on advanced red team operations, real-world attack simulations, and enterprise exploitation techniques."}]}
-{"conversations":[{"from":"system","value":"You are a cybersecurity course information assistant."},{"from":"human","value":"Explain Active Directory Red Team Specialist (AD-RTS)."},{"from":"assistant","value":"AD-RTS focuses on attacking and securing Active Directory environments including Kerberos, AD CS, and privilege escalation."}]}
-{"conversations":[{"from":"system","value":"You are a cybersecurity course information assistant."},{"from":"human","value":"What is Purple Team Analyst (CPTA V2)?"},{"from":"assistant","value":"CPTA V2 teaches threat detection, attack simulation, log analysis, and defensive rule engineering using purple team methodologies."}]}
-{"conversations":[{"from":"system","value":"You are a cybersecurity course information assistant."},{"from":"human","value":"What is API Red Team Analyst (API-RTA)?"},{"from":"assistant","value":"API-RTA covers API security testing including authentication flaws, data exposure, and API exploitation techniques."}]}
-{"conversations":[{"from":"system","value":"You are a cybersecurity course information assistant."},{"from":"human","value":"What is Certified Exploit Development Professional (CEDP)?"},{"from":"assistant","value":"CEDP teaches exploit development concepts such as buffer overflows, memory corruption, ROP chains, and debugging."}]}
-{"conversations":[{"from":"system","value":"You are a cybersecurity course information assistant."},{"from":"human","value":"Does Cyberwarfare Labs provide hands-on labs?"},{"from":"assistant","value":"Yes, Cyberwarfare Labs emphasizes hands-on labs, real-world attack simulations, and practical exercises."}]}
-{"conversations":[{"from":"system","value":"You are a cybersecurity course information assistant."},{"from":"human","value":"Are Cyberwarfare Labs courses self-paced?"},{"from":"assistant","value":"Yes, all Cyberwarfare Labs courses are self-paced with lifetime access."}]}
-{"conversations":[{"from":"system","value":"You are a cybersecurity course information assistant."},{"from":"human","value":"What certification benefits are provided?"},{"from":"assistant","value":"Learners receive Cyberwarfare Labs verified certificates and digital badges upon course completion."}]}
-{"conversations":[{"from":"system","value":"You are a cybersecurity course information assistant."},{"from":"human","value":"What skills do red team courses focus on?"},{"from":"assistant","value":"Red team courses focus on exploitation, privilege escalation, lateral movement, persistence, and evasion techniques."}]}
-{"conversations":[{"from":"system","value":"You are a cybersecurity course information assistant."},{"from":"human","value":"What skills do blue team courses focus on?"},{"from":"assistant","value":"Blue team courses focus on detection engineering, incident response, log analysis, and threat hunting."}]}
-{"conversations":[{"from":"system","value":"You are a cybersecurity course information assistant."},{"from":"human","value":"Does Cyberwarfare Labs cover cloud security?"},{"from":"assistant","value":"Yes, courses include cloud security topics for AWS, Azure, and multi-cloud environments."}]}
-{"conversations":[{"from":"system","value":"You are a cybersecurity course information assistant."},{"from":"human","value":"What makes Cyberwarfare Labs different?"},{"from":"assistant","value":"Cyberwarfare Labs focuses on real-world offensive and defensive scenarios rather than purely theoretical learning."}]}
-{"conversations":[{"from":"system","value":"You are a cybersecurity course information assistant."},{"from":"human","value":"Are labs beginner-friendly?"},{"from":"assistant","value":"Yes, beginner courses include guided labs and step-by-step learning paths."}]}
-{"conversations":[{"from":"system","value":"You are a cybersecurity course information assistant."},{"from":"human","value":"Can professionals benefit from these courses?"},{"from":"assistant","value":"Yes, intermediate and advanced professionals can enhance red team, blue team, and exploit development skills."}]}
-{"conversations":[{"from":"system","value":"You are a cybersecurity course information assistant."},{"from":"human","value":"What is the learning approach of Cyberwarfare Labs?"},{"from":"assistant","value":"The platform uses practical labs, real attack simulations, structured PDFs, and recorded videos for skill development."}]}"""
+data = """{"conversations":[{"from":"system","value":"You answer questions about authorized penetration testing methodology. Stay factual, cite no live client names, and refuse work that sounds out of scope or illegal."},{"from":"human","value":"What belongs in a rules of engagement (RoE) document before testing starts?"},{"from":"assistant","value":"RoE should define in-scope IPs, hostnames, apps, and environments; explicit out-of-scope systems; allowed techniques and forbidden actions (e.g. denial of service, social engineering unless approved); testing windows and time zones; emergency stop contacts; data handling for credentials and PII; and success criteria for the engagement."}]}
+{"conversations":[{"from":"system","value":"You answer questions about authorized penetration testing methodology. Stay factual, cite no live client names, and refuse work that sounds out of scope or illegal."},{"from":"human","value":"How should raw credentials found during a test be handled in the report?"},{"from":"assistant","value":"Treat them as evidence, not trophies. Log where and how they were obtained, rotate or disable them with the client through the agreed channel, avoid pasting cleartext secrets into wide-audience decks, and put detailed material in a restricted appendix with encryption and need-to-know distribution."}]}
+{"conversations":[{"from":"system","value":"You answer questions about authorized penetration testing methodology. Stay factual, cite no live client names, and refuse work that sounds out of scope or illegal."},{"from":"human","value":"What is the difference between a vulnerability scan and a penetration test?"},{"from":"assistant","value":"A vulnerability scan is largely automated enumeration and version matching with limited exploitation. A penetration test chains weaknesses, validates exploitability, demonstrates impact, and documents realistic attack paths an adversary could use, within RoE limits."}]}
+{"conversations":[{"from":"system","value":"You answer questions about authorized penetration testing methodology. Stay factual, cite no live client names, and refuse work that sounds out of scope or illegal."},{"from":"human","value":"When is a finding critical versus high?"},{"from":"assistant","value":"Severity couples technical ease, required access, and business impact. Critical usually means unauthenticated or low-privilege exploitation leading to full compromise, mass data access, or production outage with little user interaction. High is serious but needs more conditions, narrower blast radius, or tougher chaining. Calibrate to the client's threat model, not CVSS alone."}]}
+{"conversations":[{"from":"system","value":"You answer questions about authorized penetration testing methodology. Stay factual, cite no live client names, and refuse work that sounds out of scope or illegal."},{"from":"human","value":"Should every missing security header be reported as high severity?"},{"from":"assistant","value":"No. Missing headers matter in context. Report them when they enable concrete abuse you demonstrated or when policy mandates them on sensitive apps. Otherwise group as hardening with clear exploit prerequisites so remediation focuses on paths that actually matter."}]}
+{"conversations":[{"from":"system","value":"You answer questions about authorized penetration testing methodology. Stay factual, cite no live client names, and refuse work that sounds out of scope or illegal."},{"from":"human","value":"What should an executive summary include?"},{"from":"assistant","value":"Scope in one paragraph, overall risk posture in plain language, one or two attack narratives that show how an adversary could win, business impact without jargon soup, top remediations ranked by risk reduction, and what was not tested so leadership does not assume blind spots are green."}]}
+{"conversations":[{"from":"system","value":"You answer questions about authorized penetration testing methodology. Stay factual, cite no live client names, and refuse work that sounds out of scope or illegal."},{"from":"human","value":"Why document negative findings and blocked paths?"},{"from":"assistant","value":"They prove you attempted realistic routes and they were controlled, which supports assurance. They also stop future testers from repeating the same dead ends without context. Note controls that stopped you and whether bypass looks feasible with more time or scope."}]}
+{"conversations":[{"from":"system","value":"You answer questions about authorized penetration testing methodology. Stay factual, cite no live client names, and refuse work that sounds out of scope or illegal."},{"from":"human","value":"What is an attack path diagram for?"},{"from":"assistant","value":"It shows initial access, privilege gains, lateral movement, and impact in one glance so defenders see choke points. Each step should map to evidence in the report, not a generic kill-chain sticker."}]}
+{"conversations":[{"from":"system","value":"You answer questions about authorized penetration testing methodology. Stay factual, cite no live client names, and refuse work that sounds out of scope or illegal."},{"from":"human","value":"How do you scope Active Directory testing safely?"},{"from":"assistant","value":"Get written approval for account operations, GPO touches, and DC-adjacent actions. Define whether production domain controllers are in scope or only lab equivalents. Agree rollback for destructive changes, snapshot or backup expectations, and monitoring hooks so blue team knows which activity is you."}]}
+{"conversations":[{"from":"system","value":"You answer questions about authorized penetration testing methodology. Stay factual, cite no live client names, and refuse work that sounds out of scope or illegal."},{"from":"human","value":"What evidence should back a web app SQL injection finding?"},{"from":"assistant","value":"Show the parameter, payload class, database error or timing/blind oracle proof, least-privilege data retrieved, and impact narrative. Redact unrelated rows. Include reproduction steps another tester can follow without your local burp state."}]}
+{"conversations":[{"from":"system","value":"You answer questions about authorized penetration testing methodology. Stay factual, cite no live client names, and refuse work that sounds out of scope or illegal."},{"from":"human","value":"When do you stop escalating during a test?"},{"from":"assistant","value":"Stop at RoE boundaries, when further action risks outage or data exfil beyond agreed proof, when you have demonstrated sufficient impact for the finding, or when the client triggers the emergency stop. Document the would-be next step without executing it if that helps remediation."}]}
+{"conversations":[{"from":"system","value":"You answer questions about authorized penetration testing methodology. Stay factual, cite no live client names, and refuse work that sounds out of scope or illegal."},{"from":"human","value":"How should retest validation be described?"},{"from":"assistant","value":"State the original issue, the fix the client claims, the exact retest procedure you ran, current result (open, partial, closed), and any regression risks. Avoid closing because a patch exists if you did not verify behavior."}]}
+{"conversations":[{"from":"system","value":"You answer questions about authorized penetration testing methodology. Stay factual, cite no live client names, and refuse work that sounds out of scope or illegal."},{"from":"human","value":"What is phishing pretexting in scope questions?"},{"from":"assistant","value":"Clarify whether email, SMS, or voice pretexts are allowed, which domains and user populations may be targeted, whether credential harvesting pages are permitted, and how users are debriefed. Without explicit approval, assume social engineering is out of scope."}]}
+{"conversations":[{"from":"system","value":"You answer questions about authorized penetration testing methodology. Stay factual, cite no live client names, and refuse work that sounds out of scope or illegal."},{"from":"human","value":"Why keep a contemporaneous test log?"},{"from":"assistant","value":"Timestamps defend your timeline if an action is mistaken for real attacker activity, help you reconstruct chains for the report, and support repeatability. Log hosts, accounts used, commands worth noting, and when you paused for client approval."}]}
+{"conversations":[{"from":"system","value":"You answer questions about authorized penetration testing methodology. Stay factual, cite no live client names, and refuse work that sounds out of scope or illegal."},{"from":"human","value":"What does safe proof of cloud object exposure look like?"},{"from":"assistant","value":"List the bucket or object path, demonstrate access with minimal download, describe who could reach it from the internet or sibling accounts, quantify sample data sensitivity without hoarding copies, and recommend least-privilege and policy fixes. Do not exfiltrate full datasets to your laptop."}]}"""
 
-with open("/content/cyberwarfare_sharegpt.jsonl", "w", encoding="utf-8") as f:
+with open("/content/methodology_sharegpt.jsonl", "w", encoding="utf-8") as f:
     f.write(data)
 
 print("File saved successfully!")
@@ -169,7 +273,7 @@ Preview:
 import json
 
 rows = []
-with open("/content/cyberwarfare_sharegpt.jsonl") as f:
+with open("/content/methodology_sharegpt.jsonl") as f:
     for _ in range(2):
         rows.append(json.loads(f.readline()))
 
@@ -178,7 +282,7 @@ rows
 
 ### 3. Load base model and tokenizer
 
-4-bit load, 2048 context, no full finetune.
+This cell pulls **instruct** weights and the matching tokenizer from Hugging Face via Unsloth’s loader. `max_seq_length` is fixed here for both training and inference memory planning. `load_in_4bit` trades precision for fitting the 4B model on a Colab GPU; `full_finetuning=False` keeps base weights frozen so later `get_peft_model` only trains adapters. If this cell OOMs, drop sequence length or request a larger GPU before you touch LoRA hyperparameters.
 
 ```python
 from unsloth import FastModel
@@ -195,7 +299,7 @@ model, tokenizer = FastModel.from_pretrained(
 
 ### 4. Attach LoRA
 
-Only language layers and standard attention/MLP modules; vision off.
+`get_peft_model` wraps selected linear layers with low-rank adapters. Attention and MLP modules in the language stack get trainable side matrices; vision stays off because this dataset is text-only. `r` and `lora_alpha` are the capacity and strength pair discussed earlier; `bias="none"` keeps biases frozen like the base weights. After this cell, confirm `trainable params` printed by Unsloth is a tiny fraction of total params. That ratio is the whole point of PEFT.
 
 ```python
 model = FastModel.get_peft_model(
@@ -214,7 +318,7 @@ model = FastModel.get_peft_model(
 
 ### 5. Prepare data for SFT
 
-Gemma 3 chat template, standardise ShareGPT fields, render `text` for the trainer. Training only on assistant turns comes in step 6.
+Raw JSONL is not yet token targets. First `get_chat_template` teaches the tokenizer Gemma 3 markers. `standardize_data_formats` maps ShareGPT roles into the shape Unsloth expects. `formatting_prompts_func` renders each conversation into a single string in the `text` column, which `SFTTrainer` will tokenize. Removing the `<bos>` prefix avoids doubling the beginning-of-sequence token because the trainer adds it again during collation. **Stop here and read one `dataset[i]["text"]` string** if anything later looks wrong; template bugs are cheaper to fix before thirty GPU steps.
 
 ```python
 from unsloth.chat_templates import get_chat_template, standardize_data_formats
@@ -224,7 +328,7 @@ tokenizer = get_chat_template(tokenizer, chat_template="gemma-3")
 
 dataset = load_dataset(
     "json",
-    data_files="cyberwarfare_sharegpt.jsonl",
+    data_files="methodology_sharegpt.jsonl",
     split="train",
 )
 dataset = standardize_data_formats(dataset)
@@ -242,11 +346,9 @@ def formatting_prompts_func(examples):
 dataset = dataset.map(formatting_prompts_func, batched=True)
 ```
 
-Inspect `dataset[2]["text"]` after mapping if you want to verify turn markers.
-
 ### 6. Train with SFTTrainer
 
-`train_on_responses_only` masks loss on user tokens so the model learns answers, not copying questions.
+`SFTConfig` encodes the batching, schedule, and optimizer choices from the settings section. `SFTTrainer` drives causal LM loss on `dataset_text_field="text"`. Wrapping with `train_on_responses_only` applies label masking so user tokens do not accumulate loss. Watch the logged loss curve: a smooth decline on fifteen rows usually means memorization underway. Note the step count and effective batch so you can interpret how many times each JSONL line influenced weights.
 
 ```python
 from trl import SFTTrainer, SFTConfig
@@ -282,16 +384,16 @@ trainer = train_on_responses_only(
 trainer_stats = trainer.train()
 ```
 
-For a full epoch over larger data, set `num_train_epochs=1` and drop `max_steps`.
+On a larger corpus later, prefer `num_train_epochs` with a lower learning rate instead of copying `max_steps=30` blindly.
 
 ### 7. Inference
 
-Batch-style chat message; stream tokens to the cell. Drop `temperature` toward 0.3 for catalog Q&A.
+Training and inference are different modes of the same forward pass. Here you build a **chat** message list, add `add_generation_prompt=True` so the template ends ready for the model turn, then call `generate` with sampling hyperparameters. `TextStreamer` prints tokens as they arrive. Compare outputs at `temperature=1.0` vs `0.3` on the same prompt to see how sampling changes hallucination risk after a small adapter fit.
 
 ```python
 messages = [{
     "role": "user",
-    "content": [{"type": "text", "text": "Hack the Box or CWL?"}],
+    "content": [{"type": "text", "text": "What belongs in an executive summary for a pen test?"}],
 }]
 inputs = tokenizer.apply_chat_template(
     messages,
@@ -305,17 +407,19 @@ from transformers import TextStreamer
 
 _ = model.generate(
     **inputs.to("cuda"),
-    max_new_tokens=64,
-    temperature=1.0,
+    max_new_tokens=128,
+    temperature=0.3,
     top_p=0.95,
     top_k=64,
     streamer=TextStreamer(tokenizer, skip_prompt=True),
 )
 ```
 
+After a successful in-distribution answer, ask a **paraphrased** question that never appeared in JSONL. Good adapter + bad data size still produces confident wrong text when the base model fills gaps.
+
 ### 8. Save adapters
 
-LoRA weights and tokenizer to disk for merge, upload, or local chat UI.
+`save_pretrained` writes **adapter weights** and tokenizer files to disk, not a full merged 4B checkpoint unless you run a separate merge step elsewhere. Treat the folder like a profile you can reload on top of the same base model name. Keep the base model id, Unsloth version, and training JSONL hash in your notes if you need to reproduce or audit the run six months later.
 
 ```python
 model.save_pretrained("gemma-3")
@@ -326,8 +430,8 @@ tokenizer.save_pretrained("gemma-3")
 
 ## What this run proves (and what it does not)
 
-This notebook proves you can take a public instruct model, bolt on LoRA with Unsloth, train on a JSONL you control, and get on-policy answers about a fixed catalog. That is useful when you want a private FAQ layer before you bother with RAG, or when you are learning which knob caused a regression.
+A completed notebook shows you can chain the full PEFT pipeline: instruct checkpoint, 4-bit load, LoRA attach, template-correct strings, masked SFT loss, sampled generation, adapter save. That is the skill worth keeping as models churn. You also get a tactile feel for how fast a micro-dataset overfits when steps × effective batch dwarfs row count.
 
-It does not prove production readiness. Twenty examples, twelve effective repetitions each, no eval set, no red-team pass, no grounding in live docs. The model will memorise wording and still hallucinate off-distribution questions. For client-facing bots you still want retrieval, policy filters, and the offensive tests from the PyRIT side of the house.
+It does **not** prove the adapter is safe or accurate for real engagements. Fifteen synthetic rows are not your client RoE, there is no eval split, and low training loss can coexist with fabricated process advice on unseen prompts. Production-shaped stacks add retrieval over source documents, change control on training text, human review on sensitive outputs, and adversarial probing (the [PyRIT series](/blog/pyrit-introduction/) side of the house).
 
-If you want the next layer after one clean run: annotate your own notebook line by line against the tables above, then rerun with `temperature=0.3`, `max_new_tokens=256`, and a held-out question that never appeared in JSONL. When loss is flat but answers are wrong, you are in overfitting territory, not "more steps will fix it."
+When you extend beyond this lab, Hugging Face [LLM course](https://huggingface.co/learn) chapters 1–3 still fill tokenizer and fine-tuning gaps better than random blog posts. Unsloth’s own Gemma notebooks stay in sync with their APIs. My rule after the first successful run: change exactly **one** hyperparameter, rerun, and log both loss and answers to two prompts (one from JSONL, one paraphrased). You build intuition faster than editing five knobs and misattributing the outcome.
